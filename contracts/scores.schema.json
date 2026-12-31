@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AgentFleet 模型能力评分表 (data/scores.json)",
+  "description": "每个模型四维分，均为 1–10 的整数：reasoning（推理）、coding（编码）、speed（速度）、costTier（成本档位，1=最便宜，10=最贵，用档位不用真实单价）。键为 models.dev catalog 的 <provider>/<modelKey>。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "updatedAt", "models"],
+  "properties": {
+    "schemaVersion": {
+      "const": 1,
+      "description": "评分表格式版本，当前固定为 1。"
+    },
+    "updatedAt": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+      "description": "最近一次评分更新日期（YYYY-MM-DD，UTC）。"
+    },
+    "models": {
+      "type": "object",
+      "description": "模型 id → 四维分。modelId 形如 anthropic/claude-opus-5-6。",
+      "minProperties": 1,
+      "propertyNames": {
+        "pattern": "^[a-z0-9][a-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._:-]*$"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/modelScore"
+      }
+    }
+  },
+  "$defs": {
+    "modelScore": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reasoning", "coding", "speed", "costTier"],
+      "properties": {
+        "reasoning": { "$ref": "#/$defs/score" },
+        "coding": { "$ref": "#/$defs/score" },
+        "speed": { "$ref": "#/$defs/score" },
+        "costTier": { "$ref": "#/$defs/score" }
+      }
+    },
+    "score": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 10
+    }
+  }
+}

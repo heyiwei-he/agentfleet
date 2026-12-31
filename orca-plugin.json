@@ -1,0 +1,48 @@
+{
+  "manifestVersion": 2,
+  "id": "agentfleet",
+  "name": "AgentFleet",
+  "version": "0.1.0",
+  "description": "读取 Orca 已连接的 Agent，用社区维护的模型能力表判断谁强谁便宜，推荐「强模型规划验收、高性价比模型干活、中档模型复核」的分工，一键派活。",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "agentfleet",
+        "title": "AgentFleet",
+        "icon": "blocks",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "settings": [
+      {
+        "key": "scoresUrl",
+        "title": "评分表来源（GitHub）",
+        "description": "GitHub 上社区维护的 data/scores.json 原始地址，例如 https://raw.githubusercontent.com/<owner>/agentfleet/main/data/scores.json；留空则只用仓库内置评分表。",
+        "type": "string",
+        "default": "",
+        "placeholder": "https://raw.githubusercontent.com/<owner>/agentfleet/main/data/scores.json"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "agent:read"
+    },
+    {
+      "kind": "agent:launch"
+    },
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
+    }
+  ]
+}
