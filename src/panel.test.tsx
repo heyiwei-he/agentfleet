@@ -234,6 +234,40 @@ describe('生成分工', () => {
     assert.equal(view.find({ role: 'button', text: '一键派活' })?.disabled, true)
     await view.unmount()
   })
+
+  test('已连接但未绑定模型：明确提示是哪些 Agent 没绑定，并隐藏引擎的「没有已连接…」误导提示', async () => {
+    const none: AssignmentResult = {
+      goal: 'x',
+      difficulty: 3,
+      mode: 'no-candidate',
+      primary: null,
+      worker: null,
+      reviewer: null,
+      excluded: [],
+      workerIneligible: [],
+      notices: [{ tone: 'danger', code: 'no-candidate', text: '没有可用候选：当前没有已连接且绑定了模型的 Agent' }],
+      summary: '无法分工：没有已连接且绑定了模型的 Agent',
+      computedAt: 1
+    }
+    const unbound = readyState({ agentBindings: {}, models: [] })
+    const { view } = await mountPanel(unbound, { 'fleet.recommend': () => none })
+    await view.type(view.find({ label: '目标' })!, 'x')
+    await view.press({ text: '生成分工' })
+    assert.ok(view.find({ text: /已连接的 Agent（claude、codex、gemini）还没有绑定「所用模型」/ }) !== null)
+    assert.equal(view.summary().join('\n').includes('当前没有已连接且绑定了模型的 Agent'), false)
+    await view.unmount()
+  })
+
+  test('绑定/额度等候选输入变化后：旧推荐自动清空，提示重新生成，不会停留在过期的「无法分工」', async () => {
+    const { view } = await mountPanel(readyState())
+    await view.type(view.find({ label: '目标' })!, '写脚本')
+    await view.press({ text: '生成分工' })
+    assert.ok(view.find({ text: /主 · 规划验收/ }) !== null)
+    await view.select(view.find({ label: '所用模型：claude' })!, 'deepseek/deepseek-v4-flash')
+    assert.ok(view.find({ text: /还没有推荐/ }) !== null)
+    assert.equal(view.find({ text: /主 · 规划验收/ }), null)
+    await view.unmount()
+  })
 })
 
 describe('额度权重、四维覆盖、绑定与锁定', () => {

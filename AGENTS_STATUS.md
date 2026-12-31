@@ -138,3 +138,9 @@
 ### 补充：opencode 只列实际写进配置的供应商（2026-12-31）
 
 用户要求「只列 opencode 实际写进配置的供应商」。`src/capability/ccswitch.ts` 新增 `opencodeProviderIdsFromConfig()`，真实读取时解析 `~/.config/opencode/opencode.json` 的顶层 `provider` 键，作为 `buildCcSwitchInfo` 的 `opencodeProviderIds` 过滤 opencode 行；`provider` 对象为空（`{}`） → opencode 下拉为空，不回退；缺文件/坏 JSON/无 `provider` 对象 → 不过滤（回退全部 opencode 行）。dsh 与其他应用不受影响。真机（验证期间 Orca 自动更新到 1.4.329 并重启）重载后 `fleet.getState`：`ccSwitch.byAgentKind.opencode2` 14 个模型（amd/maas/qiniu/dots/moi/pirten/scnet/sybil），不再含 `zhipu/glm-5.4`、`zhipu/glm-5.3-flash`；单测 106 全过，validate/check/tsc 全过，`docs/panel.png` 重拍。
+
+### 补充：真机「无法分工：没有已连接且绑定了模型的 Agent」排查与提示修复（2026-12-31）
+
+用户截图反馈点「生成分工」后提示「无法分工：没有已连接且绑定了模型的 Agent」。排查：真机 `opencode2` 已连接，但 storage `agent.bindings.v1 = {"opencode2":""}`（显式未绑定），候选池为空 → 引擎返回 no-candidate；用 `plugin shot --act` 真实选择 `amd/Qwen4-35B-A3B` 可正常写入并绑定，确认下拉绑定链路本身正常，问题在于用户尚未为 opencode2 选定模型 + 提示文案把「已连接但未绑定」说成「没有已连接」+ 绑定变更后旧推荐不刷新。
+
+修复（`src/panel.tsx`）：① no-candidate 时若存在已连接但未绑定的 Agent，明确点名（如「已连接的 Agent（opencode2）还没有绑定『所用模型』：请到下方 3 节…」），并过滤掉引擎那条误导性的 no-candidate 提示；没有已连接 Agent 时单独提示先启动 Agent。② 候选/排序输入变化（绑定、额度权重、锁定主模型、四维覆盖）后自动清空旧推荐与派活结果，提示重新点「生成分工」，不再停留在过期的「无法分工」。新增 2 个面板单测，共 **108 个用例全过**，validate/check/tsc 全过；已把真机测试用的临时绑定恢复为未绑定（storage `{"opencode2":""}`），重载并重拍 `docs/panel.png`。

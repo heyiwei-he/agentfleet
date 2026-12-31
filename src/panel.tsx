@@ -169,6 +169,13 @@ function bindingOptions(
   }
 }
 
+/** 候选池/排序输入变了（绑定、额度权重、锁定、四维覆盖）：旧推荐已过期，清掉等用户重新生成。 */
+function invalidateRecommendation(): void {
+  set(recommendation, null)
+  set(dispatchOutcome, null)
+  set(recommendError, null)
+}
+
 async function loadState(refresh = false): Promise<void> {
   try {
     const state = await plugin.request('fleet.getState', refresh ? { refresh: true } : undefined)
@@ -237,6 +244,7 @@ async function onLockChange(modelId: string): Promise<void> {
     const state = await plugin.request('fleet.setLockedPrimary', { modelId: modelId || null })
     set(fleetState, state)
     set(loadError, null)
+    invalidateRecommendation()
   } catch (err) {
     set(loadError, errorText(err))
   }
@@ -247,6 +255,7 @@ async function onBindingChange(agentKind: string, modelId: string): Promise<bool
     const state = await plugin.request('fleet.setAgentBinding', { agentKind, modelId: modelId || null })
     set(fleetState, state)
     set(loadError, null)
+    invalidateRecommendation()
     return true
   } catch (err) {
     set(loadError, errorText(err))
@@ -284,6 +293,7 @@ async function onQuotaInput(modelId: string, raw: string): Promise<void> {
   try {
     const state = await plugin.request('fleet.setQuotaWeight', { modelId, weight: n })
     set(fleetState, state)
+    invalidateRecommendation()
     update(quotaDrafts, (d) => {
       const next = { ...d }
       delete next[modelId]
@@ -301,6 +311,7 @@ async function onQuotaSubmit(modelId: string, raw: string): Promise<void> {
     try {
       const state = await plugin.request('fleet.setQuotaWeight', { modelId, weight: null })
       set(fleetState, state)
+      invalidateRecommendation()
       update(quotaDrafts, (d) => {
         const next = { ...d }
         delete next[modelId]
@@ -329,6 +340,7 @@ async function onScoreInput(model: ModelView, dim: ScoreDimension, raw: string):
   try {
     const state = await plugin.request('fleet.setOverride', { modelId: model.modelId, scores })
     set(fleetState, state)
+    invalidateRecommendation()
     update(scoreDrafts, (d) => {
       const next = { ...d }
       delete next[key]
@@ -343,6 +355,7 @@ async function onClearOverride(modelId: string): Promise<void> {
   try {
     const state = await plugin.request('fleet.clearOverride', { modelId })
     set(fleetState, state)
+    invalidateRecommendation()
   } catch (err) {
     setLoadErrorFrom(err)
   }
@@ -436,6 +449,10 @@ export default function Panel() {
     if (a.agentKind && !connectedKinds.includes(a.agentKind)) connectedKinds.push(a.agentKind)
   }
   connectedKinds.sort()
+  const unboundKinds = connectedKinds.filter((k) => !state.agentBindings[k])
+  const visibleNotices = rec
+    ? rec.notices.filter((n) => !(unboundKinds.length > 0 && n.code === 'no-candidate'))
+    : []
   const lockedId = state.lockedPrimaryModelId ?? ''
   const lockOptions = [
     { value: AUTO_OPTION, label: '自动选择（推理最高）' },
@@ -558,7 +575,11 @@ export default function Panel() {
               </Stack>
             ) : (
               <Callout tone="danger" title="无法分工">
-                没有可用候选：请确认有已连接的 Agent 并为其绑定了模型，且额度权重/难度允许分工（见下方提示）。
+                {unboundKinds.length > 0
+                  ? `已连接的 Agent（${unboundKinds.join('、')}）还没有绑定「所用模型」：请到下方「3. 已连接 Agent → 所用模型」为它选择模型（或填自定义模型 ID），再回来点「生成分工」。未绑定的 Agent 不会进入候选池。`
+                  : connectedKinds.length === 0
+                    ? '当前工作区没有已连接的 Agent：请先在 Orca 中启动一个 Agent，再回来生成分工。'
+                    : '没有可用候选：请确认已绑定的模型额度权重/难度允许分工（见下方提示）。'}
               </Callout>
             )}
 
@@ -575,7 +596,7 @@ export default function Panel() {
               </Text>
             )}
 
-            {rec.notices.map((n) => (
+            {visibleNotices.map((n) => (
               <Callout tone={n.tone === 'info' ? 'neutral' : n.tone}>{n.text}</Callout>
             ))}
 
