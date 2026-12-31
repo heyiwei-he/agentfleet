@@ -92,10 +92,19 @@
 | 命令 | 结果 |
 | --- | --- |
 | `orca plugin validate . --json` | `ok: true`，exit 0，`valid: true`，`errors: []`，grants 5 项 |
-| `orca plugin test . --json` | `ok: true`，exit 0，4 个测试文件 83 个用例全过 |
+| `orca plugin test . --json` | `ok: true`，exit 0，4 个测试文件 87 个用例全过 |
 | `orca plugin check . --json` | `ok: true`，exit 0，fresh / ready / offline 三个面板场景渲染通过 |
 | `npx -y -p typescript@5.6 tsc -p . --noEmit` | exit 0，无类型错误 |
 | `node scripts/sync-builtin-scores.mjs` | 写入 `src/capability/builtin-scores.ts`（23 个模型），与 `data/scores.json` 一致 |
 | `data/scores.json` schema 校验 | 通过（`data/scores.schema.json` 与 `contracts/scores.schema.json` 哈希一致） |
 
 未做：`orca plugin dev load`（需批准插件权限指纹，由 lily 在真机确认 5 项权限后执行）；GitHub 发布动作（打 `v0.1.0` tag、加 `orca-plugin` topic）按要求等 lily 确认；面板真机截图待加载后补充。
+
+## 真机加载实测（2026-12-31，Orca 1.4.328）
+
+- `orca plugin dev load . --json` → 返回 `approval_required` + 指纹 `ap1-bfac3d574ab13c62af205a143eda0389`，权限清单与上表 5 项一致；经用户「装上这个插件试一下」指令后 `--approve` 加载成功，插件状态 `running`。
+- 首次 `fleet.getState`（无工作区）暴露并修复一个真机问题：models.dev 全量快照约 2.45 MB，`orca.storage.set` 单值上限 262144 字节，报 `value exceeds 262144 bytes`，旧代码把缓存写失败当成拉取失败导致 `catalogStatus.origin=empty`。已改为：超过 200,000 字节预算时按 UTF-8 字节自动分块（`catalog.cache.v1.chunk.<i>` + 主键 manifest），缓存写失败不再丢弃本次远程结果；补了分块/缺块/写失败 4 个单测。
+- 重载后真实状态：`catalogStatus = { origin: 'remote', offline: false, cacheDate: '2026-12-31' }`，`catalog` 23 个模型带上了 models.dev 规格（如 `anthropic/claude-opus-5-6` → Anthropic / 1,000,000 上下文 / Claude Opus 5.6）；`scoresStatus = { origin: 'builtin', offline: true, updatedAt: '2026-12-31', error: '请求超时（10s）' }`——本机直连 `raw.githubusercontent.com` 不通，按设计回退内置版并在面板标注；`workspaceId` 在通过 `orca repo add` + `orca worktree activate` 打开本仓库工作区后能正确读到。
+- 真机 `fleet.recommend`（目标「做一个贪吃蛇网页游戏」，难度 3，0 个已连接 Agent）→ `mode: 'no-candidate'` + 可读提示「没有可用候选：当前没有已连接且绑定了模型的 Agent」，没有崩溃；`fleet.setQuotaWeight` 设 3 后 `quotaWeights` 正确落库，改回 `null` 后清空。
+- `orca plugin open local.agentfleet --panel agentfleet` 可在侧边栏打开面板，`orca plugin shot` 生成真机截图 `docs/panel.png`（深色主题、读屏完整、无渲染错误）。
+- 未验证项：本机没有安装任何 Agent CLI（claude / codex / gemini / opencode 均不在 PATH，Orca 账号列表也为空），所以「已连接 Agent → 绑定模型 → 生成推荐 → 一键派活」这条真实链路没法在真机上走完，目前由 87 个单测 + `orca plugin check` 的 mock 场景覆盖。

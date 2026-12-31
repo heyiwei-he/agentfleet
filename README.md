@@ -4,6 +4,8 @@
 
 仓库：<https://github.com/heyiwei-he/agentfleet> · 进度与冲突记录：[`AGENTS_STATUS.md`](./AGENTS_STATUS.md)
 
+![AgentFleet 面板（Orca 深色主题真机截图）](./docs/panel.png)
+
 ## 功能概览
 
 - **读取已连接 Agent**：通过 Orca host API `workspace.readContext` + `agents.list` 取当前聚焦工作区里的 Agent。
@@ -104,7 +106,7 @@ Orca 支持按 Git 仓库地址安装插件（`publisher` 由仓库 owner 决定
 
 ## 离线与缓存行为
 
-- **catalog**：启动尝试拉 `https://models.dev/api.json`（约 7.5 MB，超时 15 秒），成功后写入 `catalog.cache.v1`；失败用上次缓存并在面板标注「离线缓存（日期）」；完全没有缓存则标「暂无」，但内置评分表仍可用，插件不会崩。
+- **catalog**：启动尝试拉 `https://models.dev/api.json`（约 7.5 MB，超时 15 秒），成功后写入 `catalog.cache.v1`；失败用上次缓存并在面板标注「离线缓存（日期）」；完全没有缓存则标「暂无」，但内置评分表仍可用，插件不会崩。Orca 插件 storage 单个值上限 256 KiB，而全量快照约 2.4 MB，所以大快照会自动拆成多块存到 `catalog.cache.v1.chunk.<i>`（主键存 manifest），启动时合并读取；缓存写入失败不影响本次拉到的结果。
 - **评分表**：`scoresUrl` 拉取失败用 `scores.github.v1` 缓存，再失败用内置版（`origin=builtin`，`offline=true`），面板头部状态 Badge 会显示来源。
 - 断网重启 Orca 后，面板用缓存能力表正常工作并明确标注离线（对应验收标准 6）。
 
@@ -145,7 +147,7 @@ ORCA plugin dev load . --json    # 加载为开发插件（首次需 --approve <
 
 没有构建步骤：Orca 加载时直接转译 `.ts` / `.tsx`。
 
-> 截图：`orca plugin shot <plugin-key|dir> --panel agentfleet --out agentfleet.png` 可在已加载插件的 Orca 里生成面板截图；本仓库暂未附截图，待维护者在真机加载后补充。
+> 截图：`docs/panel.png` 为 `orca plugin shot local.agentfleet --panel agentfleet` 在真机 Orca 生成的面板截图（深色主题，工作区已打开但尚未连接 Agent 的空态）。
 
 ## 二期（本期不做）
 

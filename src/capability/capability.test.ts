@@ -3,7 +3,16 @@ import { describe, test } from 'orca/testing'
 import { STORAGE_KEYS } from '../../contracts/constants'
 import type { ModelSpec, ScoresFile } from '../../contracts/types'
 import { BUILTIN_SCORES } from './builtin-scores'
-import { loadCatalog, parseCatalog, readCatalogSnapshot } from './catalog'
+import {
+  CATALOG_STORAGE_BUDGET_BYTES,
+  catalogChunkKey,
+  loadCatalog,
+  parseCatalog,
+  readCatalogCache,
+  readCatalogSnapshot,
+  splitByUtf8Bytes,
+  writeCatalogCache
+} from './catalog'
 import { DEFAULT_AGENT_MODELS, resolveEffectiveBindings } from './defaults'
 import { deriveFamily, estimateScores } from './estimate'
 import type { FetchLike, KVStore } from './io'
@@ -143,6 +152,91 @@ describe('catalog 解析与缓存', () => {
     res = await loadCatalog({ kv: memKv(), fetchImpl: fetchSequence([{ url: 'https://models.dev', body: {} }]) })
     eq(res.status.origin, 'empty', '空目录 → empty')
     assert(res.status.error?.includes('为空') === true, 'error 说明为空')
+  })
+
+  test('splitByUtf8Bytes 按字节切块且不切坏多字节字符', () => {
+    const text = '模型abc模型abc模型'
+    const chunks = splitByUtf8Bytes(text, 8)
+    assert(chunks.length > 1, '被切成多块')
+    eq(chunks.join(''), text, '拼回原文')
+    for (const c of chunks) assert(new TextEncoder().encode(c).length <= 8, '每块不超过字节预算')
+  })
+
+  test('大 catalog 快照自动分块写入（每块 ≤ 256 KiB），离线时可完整读回', async () => {
+    const bigSpecs: ModelSpec[] = []
+    for (let i = 0; i < 4000; i++) {
+      bigSpecs.push({
+        modelId: `acme/model-${i}`,
+        name: `测试模型 ${i}`,
+        providerId: 'acme',
+        providerName: 'Acme 实验室',
+        reasoningFlag: true,
+        costInput: 1,
+        costOutput: 2,
+        contextLimit: 128000,
+        family: 'acme-x'
+      })
+    }
+    const snapshot = { fetchedAt: '2026-12-31T03:00:00.000Z', models: bigSpecs }
+    const data: Record<string, unknown> = {}
+    const limitedKv: KVStore & { data: Record<string, unknown> } = {
+      data,
+      get: async (k) => (Object.prototype.hasOwnProperty.call(data, k) ? data[k] : null),
+      set: async (k, v) => {
+        if (new TextEncoder().encode(JSON.stringify(v)).length > 262144) throw new Error('value exceeds 262144 bytes')
+        data[k] = v
+      }
+    }
+    await writeCatalogCache(limitedKv, snapshot)
+    const manifest = data[STORAGE_KEYS.catalogCache] as { chunked?: boolean; chunkCount?: number }
+    eq(manifest.chunked, true, '主键存 manifest')
+    assert((manifest.chunkCount ?? 0) >= 2, '分成多块')
+    for (let i = 0; i < (manifest.chunkCount ?? 0); i++) {
+      const chunk = data[catalogChunkKey(i)]
+      assert(typeof chunk === 'string', `chunk ${i} 是字符串`)
+      const bytes = new TextEncoder().encode(chunk as string).length
+      assert(bytes <= 262144, `chunk ${i} 不超过 256 KiB（实际 ${bytes}）`)
+      assert((chunk as string).length > 0 && bytes <= CATALOG_STORAGE_BUDGET_BYTES, '不超过预算')
+    }
+    const back = await readCatalogCache(limitedKv)
+    assert(back && back.models.length === 4000, '读回 4000 个模型')
+    eq(back!.fetchedAt, snapshot.fetchedAt, 'fetchedAt 保留')
+
+    // 模拟重启后离线：只靠分块缓存加载
+    const offline = await loadCatalog({
+      kv: limitedKv,
+      fetchImpl: fetchSequence([{ url: 'https://models.dev', throws: 'offline' }])
+    })
+    eq(offline.status.origin, 'cache', '离线用缓存')
+    eq(offline.status.offline, true, 'offline')
+    eq(offline.status.cacheDate, '2026-12-31', '缓存日期')
+    eq(offline.specs.length, 4000, '缓存里 4000 个模型')
+  })
+
+  test('分块缓存缺块视为不可用（不抛异常）', async () => {
+    const data: Record<string, unknown> = {
+      [STORAGE_KEYS.catalogCache]: { chunked: true, fetchedAt: '2026-12-31T00:00:00.000Z', chunkCount: 2 },
+      [catalogChunkKey(0)]: '[{"modelId":"a' // 只有半块
+    }
+    const kv: KVStore = { get: async (k) => (k in data ? data[k] : null), set: async () => {} }
+    eq(await readCatalogCache(kv), null, '缺块返回 null')
+  })
+
+  test('缓存写入失败（storage 配额）不丢弃本次拉到的目录', async () => {
+    const kv: KVStore = {
+      get: async () => null,
+      set: async () => {
+        throw new Error('value exceeds 262144 bytes')
+      }
+    }
+    const res = await loadCatalog({
+      kv,
+      fetchImpl: fetchSequence([{ url: 'https://models.dev/api.json', body: SAMPLE_API }])
+    })
+    eq(res.status.origin, 'remote', '仍为 remote')
+    eq(res.status.offline, false, 'offline=false')
+    eq(res.status.error, null, '无错误')
+    eq(res.specs.length, 3, '拿到 specs')
   })
 })
 

@@ -113,7 +113,11 @@ export async function loadScores(opts: {
     const { file, error } = validateScoresFile(raw)
     if (!file) throw new Error(`评分表校验失败：${error}`)
     const snapshot: ScoresSnapshot = { fetchedAt: new Date(now()).toISOString(), file }
-    await kv.set(STORAGE_KEYS.scoresCache, snapshot)
+    try {
+      await kv.set(STORAGE_KEYS.scoresCache, snapshot)
+    } catch {
+      // 缓存写失败不影响本次拉到的评分表
+    }
     return {
       file,
       snapshot,

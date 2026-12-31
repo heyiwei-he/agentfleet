@@ -99,6 +99,89 @@ export interface LoadCatalogResult {
 }
 
 /**
+ * Orca 插件 storage 单个值上限 256 KiB（超了会报 `value exceeds 262144 bytes`）。
+ * models.dev 全量快照约 2.4 MB，所以超过预算时拆成多个块，块键为 `<catalog.cache.v1>.chunk.<i>`，
+ * 主键 `catalog.cache.v1` 存一个 chunked manifest。小快照（测试/精简目录）仍直接存单个对象。
+ */
+export const CATALOG_STORAGE_BUDGET_BYTES = 200_000
+const CHUNK_KEY_PREFIX = `${STORAGE_KEYS.catalogCache}.chunk.`
+
+export interface CatalogCacheManifest {
+  chunked: true
+  fetchedAt: string
+  chunkCount: number
+}
+
+export function catalogChunkKey(index: number): string {
+  return `${CHUNK_KEY_PREFIX}${index}`
+}
+
+function utf8Bytes(text: string): number {
+  return new TextEncoder().encode(text).length
+}
+
+/** 按 UTF-8 字节预算把字符串切成块（不会把多字节字符切坏，因为按 JS 字符遍历后再测字节）。 */
+export function splitByUtf8Bytes(text: string, maxBytes: number): string[] {
+  const chunks: string[] = []
+  let current = ''
+  let currentBytes = 0
+  for (const ch of text) {
+    const size = utf8Bytes(ch)
+    if (current && currentBytes + size > maxBytes) {
+      chunks.push(current)
+      current = ''
+      currentBytes = 0
+    }
+    current += ch
+    currentBytes += size
+  }
+  if (current) chunks.push(current)
+  return chunks
+}
+
+/** 写 catalog 缓存（自动分块）。写失败由调用方决定是否忽略。 */
+export async function writeCatalogCache(kv: KVStore, snapshot: CatalogSnapshot): Promise<void> {
+  const serialized = JSON.stringify(snapshot)
+  if (utf8Bytes(serialized) <= CATALOG_STORAGE_BUDGET_BYTES) {
+    await kv.set(STORAGE_KEYS.catalogCache, snapshot)
+    return
+  }
+  const chunks = splitByUtf8Bytes(serialized, CATALOG_STORAGE_BUDGET_BYTES)
+  for (let i = 0; i < chunks.length; i++) {
+    await kv.set(catalogChunkKey(i), chunks[i])
+  }
+  const manifest: CatalogCacheManifest = {
+    chunked: true,
+    fetchedAt: snapshot.fetchedAt,
+    chunkCount: chunks.length
+  }
+  // manifest 最后写：写一半失败时不会留下指向缺失块的 manifest
+  await kv.set(STORAGE_KEYS.catalogCache, manifest)
+}
+
+/** 读 catalog 缓存：兼容单对象快照与分块 manifest；损坏/缺块返回 null。 */
+export async function readCatalogCache(kv: KVStore): Promise<CatalogSnapshot | null> {
+  const raw = await kv.get(STORAGE_KEYS.catalogCache)
+  if (!isRecord(raw)) return null
+  if (raw.chunked === true) {
+    const chunkCount = raw.chunkCount
+    if (typeof chunkCount !== 'number' || !Number.isInteger(chunkCount) || chunkCount < 1) return null
+    try {
+      let serialized = ''
+      for (let i = 0; i < chunkCount; i++) {
+        const chunk = await kv.get(catalogChunkKey(i))
+        if (typeof chunk !== 'string') return null
+        serialized += chunk
+      }
+      return readCatalogSnapshot(JSON.parse(serialized))
+    } catch {
+      return null
+    }
+  }
+  return readCatalogSnapshot(raw)
+}
+
+/**
  * 启动时调用：总是尝试拉取 models.dev（启动即刷新）；失败则回退本地缓存并在 status 里标 offline。
  * 缓存也没有 → origin='empty'，面板提示目录为空。
  */
@@ -109,14 +192,18 @@ export async function loadCatalog(opts: {
   now?: () => number
 }): Promise<LoadCatalogResult> {
   const { kv, fetchImpl, timeoutMs = CATALOG_TIMEOUT_MS, now = Date.now } = opts
-  const cached = readCatalogSnapshot(await kv.get(STORAGE_KEYS.catalogCache))
+  const cached = await readCatalogCache(kv)
 
   try {
     const raw = await fetchJsonWithTimeout(fetchImpl, ENDPOINTS.catalog, timeoutMs)
     const specs = parseCatalog(raw)
     if (specs.length === 0) throw new Error('catalog 内容为空或格式不对')
     const snapshot: CatalogSnapshot = { fetchedAt: new Date(now()).toISOString(), models: specs }
-    await kv.set(STORAGE_KEYS.catalogCache, snapshot)
+    try {
+      await writeCatalogCache(kv, snapshot)
+    } catch {
+      // 缓存写失败（例如超出 storage 配额）不影响本次拉到的目录结果
+    }
     const fetchedAt = snapshot.fetchedAt
     return {
       specs,
