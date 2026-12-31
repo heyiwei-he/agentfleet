@@ -47,6 +47,8 @@ const dispatchOutcome = atom<DispatchOutcome | null>(null)
 const quotaDrafts = atom<Record<string, string>>({})
 /** 四维分输入草稿：`${modelId}:${dim}` → 字符串。 */
 const scoreDrafts = atom<Record<string, string>>({})
+/** 自定义模型 ID 输入草稿：agentKind → 字符串（绑定成功后清掉）。 */
+const bindingDrafts = atom<Record<string, string>>({})
 
 const SCORE_DIMS: { dim: ScoreDimension; label: string }[] = [
   { dim: 'reasoning', label: '推理' },
@@ -197,13 +199,36 @@ async function onLockChange(modelId: string): Promise<void> {
   }
 }
 
-async function onBindingChange(agentKind: string, modelId: string): Promise<void> {
+async function onBindingChange(agentKind: string, modelId: string): Promise<boolean> {
   try {
     const state = await plugin.request('fleet.setAgentBinding', { agentKind, modelId: modelId || null })
     set(fleetState, state)
     set(loadError, null)
+    return true
   } catch (err) {
     set(loadError, errorText(err))
+    return false
+  }
+}
+
+/** 校验并提交「自定义模型 ID」：形状 provider/model，不能含空格。 */
+async function onCustomBindingSubmit(agentKind: string): Promise<void> {
+  const raw = (read(bindingDrafts)[agentKind] ?? '').trim()
+  if (!raw) {
+    set(loadError, `请先为 ${agentKind} 输入自定义模型 ID（形如 provider/model）`)
+    return
+  }
+  if (/\s/.test(raw) || !/^[^/]+\/.+$/.test(raw)) {
+    set(loadError, '自定义模型 ID 需形如 provider/model（例如 openai/gpt-6.1-sol），且不能包含空格')
+    return
+  }
+  const ok = await onBindingChange(agentKind, raw)
+  if (ok) {
+    update(bindingDrafts, (d) => {
+      const next = { ...d }
+      delete next[agentKind]
+      return next
+    })
   }
 }
 
@@ -555,7 +580,8 @@ export default function Panel() {
         ) : (
           <Stack gap="sm">
             <Text size="xs" muted>
-              同一类型的 Agent 共用一条「所用模型」绑定；未绑定模型的 Agent 不会进入候选池。默认值是按常见用法猜的，可直接改。
+              同一类型的 Agent 共用一条「所用模型」绑定；未绑定模型的 Agent 不会进入候选池，也不会自动猜默认模型。
+              下拉候选来自社区评分表（data/scores.json），只是可评估的模型清单，不代表你已开通或本机拥有——请按你实际使用的模型选择，或用下方自定义模型 ID 绑定任意 provider/model（不在评分表里的会标「估算」）。
             </Text>
             {connectedKinds.map((kind) => {
               const agents = state.agents.filter((a) => a.agentKind === kind)
@@ -582,6 +608,18 @@ export default function Panel() {
                     ]}
                     onChange={(v) => void onBindingChange(kind, v === UNBOUND_OPTION ? '' : v)}
                   />
+                  <Row gap="xs" align="end" wrap>
+                    <Input
+                      label={`自定义模型 ID：${kind}`}
+                      value={read(bindingDrafts)[kind] ?? ''}
+                      placeholder="provider/model，例如 openai/gpt-6.1-sol"
+                      onChange={(v) => update(bindingDrafts, (d) => ({ ...d, [kind]: v }))}
+                      onSubmit={() => void onCustomBindingSubmit(kind)}
+                    />
+                    <Button variant="outline" size="sm" onPress={() => void onCustomBindingSubmit(kind)}>
+                      绑定自定义模型
+                    </Button>
+                  </Row>
                 </Stack>
               )
             })}

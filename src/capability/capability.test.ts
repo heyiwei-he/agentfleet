@@ -13,7 +13,7 @@ import {
   splitByUtf8Bytes,
   writeCatalogCache
 } from './catalog'
-import { DEFAULT_AGENT_MODELS, resolveEffectiveBindings } from './defaults'
+import { normalizeModelId, resolveEffectiveBindings } from './defaults'
 import { deriveFamily, estimateScores } from './estimate'
 import type { FetchLike, KVStore } from './io'
 import { loadScores, validateScoresFile } from './scores'
@@ -475,23 +475,27 @@ describe('估算分与生效分数优先级', () => {
   })
 })
 
-describe('默认 Agent 绑定', () => {
-  test('DEFAULT_AGENT_MODELS 的模型都在内置评分表里', () => {
-    for (const kind of Object.keys(DEFAULT_AGENT_MODELS)) {
-      const id = DEFAULT_AGENT_MODELS[kind]
-      assert(Boolean(BUILTIN_SCORES.models[id]), `${kind} 的默认模型 ${id} 应在内置评分表里`)
-    }
+describe('Agent 绑定解析（不自动套默认模型）', () => {
+  test('normalizeModelId：接受 provider/model，拒绝空串、空格与缺少 / 的输入', () => {
+    eq(normalizeModelId('  openai/gpt-6.1-sol  '), 'openai/gpt-6.1-sol', 'trim 后保留')
+    eq(normalizeModelId('openrouter/anthropic/claude-sonnet-5-6'), 'openrouter/anthropic/claude-sonnet-5-6', '多段 / 允许')
+    eq(normalizeModelId(''), null, '空串拒绝')
+    eq(normalizeModelId('gpt-6.1-sol'), null, '缺 / 拒绝')
+    eq(normalizeModelId('/gpt'), null, '缺 provider 拒绝')
+    eq(normalizeModelId('openai/'), null, '缺 model 拒绝')
+    eq(normalizeModelId('openai/gpt 6'), null, '含空格拒绝')
   })
 
-  test('resolveEffectiveBindings：未存过用默认；存了覆盖默认；存空串=显式不绑定', () => {
-    const available = new Set(Object.keys(BUILTIN_SCORES.models))
-    const eff = resolveEffectiveBindings({ claude: 'deepseek/deepseek-v4-pro', codex: '' }, ['claude', 'codex', 'gemini'], available)
+  test('resolveEffectiveBindings：只认显式存过的非空绑定；没存过不猜默认；存空串 = 不绑定', () => {
+    const eff = resolveEffectiveBindings(
+      { claude: 'deepseek/deepseek-v4-pro', codex: '', opencode2: 'openai/custom-model' },
+      ['claude', 'codex', 'gemini', 'opencode2']
+    )
     eq(eff.claude, 'deepseek/deepseek-v4-pro', '用户选过的模型生效')
     eq(Object.prototype.hasOwnProperty.call(eff, 'codex'), false, '显式不绑定 → 不进候选池')
-    eq(eff.gemini, 'google/gemini-3.1-pro-preview', '没存过 → 默认映射')
-    const eff2 = resolveEffectiveBindings({ claude: 'bogus/removed' }, ['claude'], new Set(['x/y']))
-    eq(eff2['claude'], 'bogus/removed', '已存绑定即使不在评分表也保留（走估算）')
-    const eff3 = resolveEffectiveBindings({}, ['claude'], new Set(['x/y']))
-    eq(Object.keys(eff3).length, 0, '默认模型不在可用目录时不绑定')
+    eq(Object.prototype.hasOwnProperty.call(eff, 'gemini'), false, '没存过 → 不自动给默认模型')
+    eq(eff.opencode2, 'openai/custom-model', '自定义模型 id 原样保留（走估算）')
+    const eff2 = resolveEffectiveBindings({}, ['claude', 'codex'])
+    eq(Object.keys(eff2).length, 0, 'storage 为空 → 没有任何绑定')
   })
 })

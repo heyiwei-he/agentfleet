@@ -6,7 +6,7 @@
 
 - [x] **波次 0**：`orca skills get orca-plugin-authoring` 拿官方指南（Orca 1.4.328，CLI 实际路径 `D:\Orac\resources\bin\orca.exe`，不在 PATH 上）；`worker-panel` 脚手架；核实网络权限；冻结 `contracts/`；提交 `main`（`3287a7c`）。
 - [x] **用户拍板**（波次 1 前）：
-  1. 冲突 1：采用「面板给每个已连接 Agent 一个『所用模型』下拉，绑定存 storage；未绑定不进候选池」方案，另附可改的默认映射。
+  1. 冲突 1：采用「面板给每个已连接 Agent 一个『所用模型』下拉，绑定存 storage；未绑定不进候选池」方案（后续按真机反馈去掉了自动默认映射，见文末修订）。
   3. 冲突 3：批准方案 A，新增 `workspace:read`，共 **5 项能力**。
   4. 冲突 4：仓库为 `https://github.com/heyiwei-he/agentfleet`，`repository` / `homepage` / 默认 `scoresUrl` 已指向它。
 - [x] **波次 1**（由主控代理在同一工作区一次完成，模块按 A / B / C 拆分，互不越界）：
@@ -22,7 +22,7 @@
 
 | 事项 | 结论 |
 | --- | --- |
-| 冲突 1：Agent 模型来源 | 面板给每个已连接 Agent 一个「所用模型」下拉（`Select`），绑定存 storage `agent.bindings.v1`；未绑定不进候选池；另给 `DEFAULT_AGENT_MODELS` 默认映射可改。 |
+| 冲突 1：Agent 模型来源 | 面板给每个已连接 Agent 一个「所用模型」下拉（`Select`），绑定存 storage `agent.bindings.v1`；未绑定不进候选池；不自动猜默认模型；另支持自定义模型 ID。 |
 | 冲突 3：派活权限 | 方案 A：加入 `workspace:read`，最终能力共 5 项。 |
 | 冲突 4：仓库地址 | `https://github.com/heyiwei-he/agentfleet`；`scoresUrl` 默认 `https://raw.githubusercontent.com/heyiwei-he/agentfleet/main/data/scores.json`（设置留空 = 只用内置版）。 |
 | 网络权限 | 不需要也无法声明（manifest 无网络能力项），所有远程请求在 `trusted-worker` 里用用户本机网络发起。 |
@@ -32,7 +32,7 @@
 ### 冲突 1：Orca host API 读不到 Agent 用的模型（已按用户决策解决）
 
 - `agents.list` 只返回 `{ terminalId, title, agent, state, stateStartedAt, sessionId?, task? }`；`agent` 是 agent kind（`claude` / `codex` / `gemini` / …），整个插件 Host API 里没有任何字段返回模型名。
-- 解决：面板给每个已连接 Agent 一个「所用模型」下拉，绑定存 `orca.storage` 的 `agent.bindings.v1`（`agentKind → modelId`）；未绑定不进候选池；`src/capability/defaults.ts` 的 `DEFAULT_AGENT_MODELS` 提供可被用户选择覆盖的默认映射；storage 里存空串 `''` 表示用户显式选择「未绑定」，覆盖默认映射。
+- 解决：面板给每个已连接 Agent 一个「所用模型」下拉，绑定存 `orca.storage` 的 `agent.bindings.v1`（`agentKind → modelId`）；未绑定不进候选池；**不自动套任何默认模型**（只有用户显式选择/填写的绑定才生效）；storage 里存空串 `''` 表示用户显式选择「未绑定」。下拉候选来自社区评分表（不代表用户已开通），并支持填自定义模型 ID。
 
 ### 冲突 2：manifest 没有「网络权限 / 域名白名单」（核实结论，无需变更）
 
@@ -82,7 +82,7 @@
   - `scores.ts`：按 `contracts/scores.schema.json` 严格校验（`validateScoresFile`）；`scoresUrl` 为空直接内置版（offline=true，error=null）；拉取失败回退 `scores.github.v1` 缓存，再回退内置版。
   - `estimate.ts`：未知模型按同系列各维最低分估算，无同系列取全表最低，空表回退 1。
   - `table.ts`：`resolveModelScore` 优先级 override > github/builtin > estimate；`boundModelIds` / `buildViews` 组装 `ModelView[]`。
-  - `defaults.ts`：`LAUNCHABLE_AGENT_KINDS`（26 种，与 host `agent.launch` 运行时校验一致）、`DEFAULT_AGENT_MODELS`、`resolveEffectiveBindings`（storage 空串 = 显式未绑定）。
+  - `defaults.ts`：`LAUNCHABLE_AGENT_KINDS`（26 种，与 host `agent.launch` 运行时校验一致）、`normalizeModelId`（自定义模型 ID 形状校验：`provider/model`、无空格）、`resolveEffectiveBindings`（只认 storage 里显式保存的非空绑定，空串/没存过都不绑定，不猜默认）。
 - **worker** `src/worker.ts`：注册 `fleet.getState / refreshScores / refreshCatalog / setQuotaWeight / setOverride / clearOverride / setLockedPrimary / setAgentBinding / recommend / dispatch`；写操作后 post `fleet.changed`；`dispatch` 校验主模型绑定与 Agent 在线/可启动/有 `workspaceId`，失败映射 `code / retryable / retryAfterMs` 与中文 `hint`，不自动重试、不换模型重发。**偏差**：默认 `scoresUrl` 非空，首次 `getState` 会尝试拉 GitHub（离线自动回退缓存/内置版，面板标注离线）。
 - **面板** `src/panel.tsx`：四个区块——① 目标 + 难度 + 锁定主模型 + 生成分工；② 分工推荐（主/工/审三行含四维分、理由、额度权重输入、一键派活、错误提示且保留推荐）；③ 已连接 Agent →「所用模型」下拉 + 状态；④ 模型列表（四维分输入、额度权重输入、恢复评分表、估算标注、绑定 Agent/提供方/系列）；头部 Badge 显示评分表来源（GitHub 最新 / 缓存 / 内置版兜底 / 未配置）与 catalog 状态（在线 / 离线缓存含日期 / 暂无）以及工作区。跟随宿主主题变量。
 - **测试**：`src/engine/recommend.test.ts`、`src/capability/capability.test.ts`、`src/worker.test.ts`、`src/panel.test.tsx`（`orca/testing` 的 `mockHost` / `mountWorker` / `mount`）；`src/panel.check.ts` 提供 fresh / ready / offline 三个渲染场景（用固定 `requests` 顶替 worker，check 时不联网）。
@@ -108,3 +108,17 @@
 - 真机 `fleet.recommend`（目标「做一个贪吃蛇网页游戏」，难度 3，0 个已连接 Agent）→ `mode: 'no-candidate'` + 可读提示「没有可用候选：当前没有已连接且绑定了模型的 Agent」，没有崩溃；`fleet.setQuotaWeight` 设 3 后 `quotaWeights` 正确落库，改回 `null` 后清空。
 - `orca plugin open local.agentfleet --panel agentfleet` 可在侧边栏打开面板，`orca plugin shot` 生成真机截图 `docs/panel.png`（深色主题、读屏完整、无渲染错误）。
 - 未验证项：本机没有安装任何 Agent CLI（claude / codex / gemini / opencode 均不在 PATH，Orca 账号列表也为空），所以「已连接 Agent → 绑定模型 → 生成推荐 → 一键派活」这条真实链路没法在真机上走完，目前由 87 个单测 + `orca plugin check` 的 mock 场景覆盖。
+
+## 后续修订：真机试用反馈（2026-12-31）
+
+用户反馈「所用模型」下拉里出现了实际上自己并没有的模型（截图为 GPT-5.4 mini / GPT-6 Luna / GPT-6.1 Sol / GLM 等），经核实：
+
+- 下拉候选来自 `data/scores.json` 的 23 个社区评分表种子模型（`buildViews` 里 `catalog = 评分表模型 ∪ 已绑定模型`），只是 models.dev 公共目录里存在的型号，不代表用户已开通/本机可用；Orca host API 也不提供账号模型清单。
+- 真机当时连接了 `opencode2`，`DEFAULT_AGENT_MODELS.opencode2 = 'openai/gpt-6.1-sol'` 被自动套用，导致它被默认勾选并进入候选池——与「未绑定不进候选池」的约定不符，是波次 1 多加默认映射的副作用。
+
+修订内容：
+
+- 删除 `DEFAULT_AGENT_MODELS` 自动默认绑定；`resolveEffectiveBindings(stored, connectedKinds)` 只认 storage 里显式保存的非空绑定，没存过/存空串都不绑定、不进候选池。
+- 面板「3. 已连接 Agent → 所用模型」增加说明：候选来自社区评分表，不代表已开通或本机拥有；并新增「自定义模型 ID」输入框 + 「绑定自定义模型」按钮（形状 `provider/model`，不能含空格；不在评分表里的模型走估算并标注）。worker 端 `fleet.setAgentBinding` 同步做形状校验与 trim。
+- 测试：更新 capability / worker / panel 单测（显式绑定夹具、无默认不猜、自定义模型 ID 合法/非法、面板未绑定显示与提示），共 90 个用例全过；`validate` / `check` / `tsc` 全过。
+- 真机重载后：工作区 `测试插件` 里 `opencode2` 已显示「未绑定」，`agentBindings = {}`、`models = 0`；重拍 `docs/panel.png`。

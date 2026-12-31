@@ -269,6 +269,33 @@ describe('额度权重、四维覆盖、绑定与锁定', () => {
     await view.unmount()
   })
 
+  test('未绑定 Agent 显示「未绑定」且不自动带入任何模型；候选列表注明来自评分表', async () => {
+    const state = readyState({ agentBindings: { claude: 'anthropic/claude-opus-5-6', codex: 'anthropic/claude-sonnet-5-6' } })
+    const { view } = await mountPanel(state)
+    assert.equal(view.valueOf(view.find({ label: '所用模型：gemini' })!), '__none__')
+    assert.ok(view.find({ text: /不代表你已开通或本机拥有/ }) !== null)
+    assert.ok(view.find({ label: '自定义模型 ID：gemini' }) !== null)
+    await view.unmount()
+  })
+
+  test('自定义模型 ID：合法形状发 fleet.setAgentBinding 并清空草稿；非法形状只提示不发请求', async () => {
+    const { view, calls } = await mountPanel(readyState())
+    const input = view.find({ label: '自定义模型 ID：claude' })!
+    await view.type(input, 'openai/my-custom-model')
+    await view.press({ text: '绑定自定义模型' })
+    assert.deepEqual(lastCall(calls, 'fleet.setAgentBinding'), {
+      agentKind: 'claude',
+      modelId: 'openai/my-custom-model'
+    })
+    assert.equal(view.valueOf(view.find({ label: '自定义模型 ID：claude' })!), '')
+
+    const before = calls.filter((c) => c.name === 'fleet.setAgentBinding').length
+    await view.type(view.find({ label: '自定义模型 ID：codex' })!, 'bad id without slash', { submit: true })
+    assert.equal(calls.filter((c) => c.name === 'fleet.setAgentBinding').length, before)
+    assert.ok(view.find({ text: /需形如 provider\/model/ }) !== null)
+    await view.unmount()
+  })
+
   test('改「锁定主模型」下拉：发 fleet.setLockedPrimary；自动选择时传 null', async () => {
     const { view, calls } = await mountPanel(readyState())
     await view.select(view.find({ label: '锁定主模型' })!, 'anthropic/claude-sonnet-5-6')

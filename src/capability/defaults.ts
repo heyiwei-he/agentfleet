@@ -1,6 +1,7 @@
-// 模块 A：Agent kind → 默认模型的猜测映射（仅用于「用户没在面板里选过」时的开箱默认值）。
+// Orca agent kind 与「所用模型」绑定的解析。
 // Orca host API 不返回每个 Agent 实际使用的模型（见 AGENTS_STATUS.md 冲突 1），
-// 所以这里只是按常见用法给出的默认绑定：面板标注为「默认」，用户随时可以在下拉里改。
+// 也不暴露用户账号下真正可用的模型列表，所以这里**不做任何默认绑定猜测**：
+// 只有用户在面板里显式选择/填写的绑定才算数，未绑定的 Agent 不进候选池。
 
 /** Orca agent.launch 允许的 agent kind 全集（来自官方 host API 类型）。 */
 export const LAUNCHABLE_AGENT_KINDS = [
@@ -38,56 +39,28 @@ export function isLaunchableAgentKind(value: string): value is LaunchableAgentKi
   return (LAUNCHABLE_AGENT_KINDS as readonly string[]).includes(value)
 }
 
-/** agentKind → 默认绑定的模型 id（都在 data/scores.json 里）。 */
-export const DEFAULT_AGENT_MODELS: Record<string, string> = {
-  claude: 'anthropic/claude-sonnet-5-6',
-  codebuddy: 'anthropic/claude-sonnet-5-6',
-  cursor: 'anthropic/claude-sonnet-5-6',
-  droid: 'anthropic/claude-sonnet-5-6',
-  jcode: 'anthropic/claude-sonnet-5-6',
-  kiro: 'anthropic/claude-sonnet-5-6',
-  codex: 'openai/gpt-6.1-sol',
-  opencode2: 'openai/gpt-6.1-sol',
-  pi: 'openai/gpt-6.1-sol',
-  omp: 'openai/gpt-6.1-sol',
-  'prime-agent': 'openai/gpt-6.1-sol',
-  hermes: 'openai/gpt-6.1-sol',
-  gemini: 'google/gemini-3.1-pro-preview',
-  antigravity: 'google/gemini-3.1-pro-preview',
-  opencode: 'deepseek/deepseek-v4-pro',
-  'qwen-code': 'alibaba/qwen3.8-max',
-  qoder: 'alibaba/qwen3.8-max',
-  'qoder-cn': 'alibaba/qwen3.8-max',
-  kimi: 'moonshotai/kimi-k3.1-pro',
-  zcode: 'zai/glm-5.4',
-  'mimo-code': 'minimax/MiniMax-M4',
-  grok: 'xai/grok-4.7',
-  copilot: 'openai/gpt-5.4-mini',
-  devin: 'anthropic/claude-opus-5-6',
-  muse: 'deepseek/deepseek-v4-flash',
-  dsh: 'deepseek/deepseek-v4-flash'
+/** 自定义模型 id 的基本形状：`provider/model`（允许 model 部分带 `/`），不能含空白。 */
+export function normalizeModelId(raw: string): string | null {
+  const trimmed = raw.trim()
+  if (!trimmed || /\s/.test(trimmed)) return null
+  if (!/^[^/]+\/.+$/.test(trimmed)) return null
+  return trimmed
 }
 
 /**
- * 计算生效绑定：
- * - storage 里显式存了 ''（用户选了「未绑定」）→ 不绑定；
- * - storage 里存了 modelId → 用它；
- * - storage 里没有该 kind → 用 DEFAULT_AGENT_MODELS 的默认模型（仅当它在当前可选目录里）。
+ * 计算生效绑定：只认 storage 里显式存过的绑定。
+ * - storage 里存了非空 modelId → 生效（不在评分表里也保留，评分走估算）；
+ * - storage 里存了 ''（用户选了「未绑定」）或没存过 → 不进候选池，不猜默认模型。
  */
 export function resolveEffectiveBindings(
   stored: Record<string, string>,
-  connectedKinds: string[],
-  availableModelIds: Set<string>
+  connectedKinds: string[]
 ): Record<string, string> {
   const out: Record<string, string> = {}
   for (const kind of connectedKinds) {
-    if (Object.prototype.hasOwnProperty.call(stored, kind)) {
-      const v = stored[kind]
-      if (typeof v === 'string' && v) out[kind] = v
-      continue
-    }
-    const def = DEFAULT_AGENT_MODELS[kind]
-    if (def && availableModelIds.has(def)) out[kind] = def
+    if (!Object.prototype.hasOwnProperty.call(stored, kind)) continue
+    const value = stored[kind]
+    if (typeof value === 'string' && value.trim()) out[kind] = value.trim()
   }
   return out
 }

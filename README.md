@@ -9,7 +9,7 @@
 ## 功能概览
 
 - **读取已连接 Agent**：通过 Orca host API `workspace.readContext` + `agents.list` 取当前聚焦工作区里的 Agent。
-- **Agent → 模型绑定**：Orca 的 `agents.list` 不返回模型名，所以面板给每个已连接的 Agent 一个「所用模型」下拉（绑定存 `orca.storage` 的 `agent.bindings.v1`）；未绑定的 Agent 不进候选池。另有一张 `agentKind → 默认模型` 映射（可被用户选择覆盖）。
+- **Agent → 模型绑定**：Orca 的 `agents.list` 不返回模型名，所以面板给每个已连接的 Agent 一个「所用模型」下拉（绑定存 `orca.storage` 的 `agent.bindings.v1`）；未绑定的 Agent 不进候选池，插件不会自动猜默认模型。下拉候选来自社区评分表，只是可评估的模型清单，不代表你已开通；也可填自定义模型 ID（provider/model）。
 - **能力表**：
   - catalog：启动时拉 `https://models.dev/api.json`（规格、价格、上下文长度），缓存到 `catalog.cache.v1`，失败时用上次缓存并标注「离线缓存 + 日期」。
   - 评分：仓库内 `data/scores.json`，每个模型四维分（1–10 整数）：`reasoning` 推理、`coding` 编码、`speed` 速度、`costTier` 成本档位（1=最便宜，10=最贵，用档位不用真实单价）。
@@ -66,7 +66,7 @@ Orca 支持按 Git 仓库地址安装插件（`publisher` 由仓库 owner 决定
 ## 使用
 
 1. 在 Orca 工作区里启动至少一个 Agent（Claude Code / Codex / Gemini 等），打开 AgentFleet 面板。
-2. 在「已连接的 Agent」区给每个 Agent 选择它实际使用的模型（未绑定则不进候选池）；内置默认映射也会自动填上，可直接改。
+2. 在「已连接的 Agent」区给每个 Agent 选择它实际使用的模型（未绑定则不进候选池，插件不会自动猜默认模型；下拉候选来自评分表，不代表你已开通，也可直接填自定义模型 ID，如 `openai/gpt-6.1-sol`，不在评分表里的会标「估算」）。
 3. 输入目标一句话（例如「做一个贪吃蛇网页游戏」），选难度 1–5（默认 3），点「生成分工」。
 4. 需要时在「分工推荐」里锁定主模型（下拉选具体模型；选「自动选择」解除锁定），或给某模型填额度权重（0–100，手动估算）。
 5. 点「一键派活」把提示词发给主 Agent；失败会在面板显示原因并保留推荐结果。
@@ -114,7 +114,7 @@ Orca 支持按 Git 仓库地址安装插件（`publisher` 由仓库 owner 决定
 
 按任务书要求，所有冲突都记录在 [`AGENTS_STATUS.md`](./AGENTS_STATUS.md)，结论如下：
 
-1. `agents.list` 不返回模型名 → 面板给每个已连接 Agent 一个「所用模型」下拉，绑定存 storage，未绑定不进候选池；另有可改的默认映射。（用户已确认）
+1. `agents.list` 不返回模型名 → 面板给每个已连接 Agent 一个「所用模型」下拉，绑定存 storage，未绑定不进候选池；只有用户显式选择/填写的绑定才生效，不自动猜默认模型。（用户已确认；后按真机试用反馈去掉自动默认）
 2. manifest 没有网络权限枚举 → 远程拉取放 `trusted-worker`，无需也无法声明域名白名单。（核实结论）
 3. `agent.launch` 需要 `workspaceId` → 新增 `workspace:read`，共 5 项能力。（用户已确认，方案 A）
 4. 仓库 owner 未定 → 已确认仓库为 `https://github.com/heyiwei-he/agentfleet`，`repository` / `homepage` / `scoresUrl` 默认值已指向它。
@@ -126,7 +126,7 @@ Orca 支持按 Git 仓库地址安装插件（`publisher` 由仓库 owner 决定
 - `data/scores.json`、`data/scores.schema.json`：社区评分表与 schema。
 - `scripts/sync-builtin-scores.mjs`：把 `data/scores.json` 同步为 `src/capability/builtin-scores.ts`。
 - `src/engine/recommend.ts`：纯函数分工引擎 + 单元测试。
-- `src/capability/`：catalog / 评分表拉取与缓存、覆盖层、估算兜底、默认绑定。
+- `src/capability/`：catalog / 评分表拉取与缓存、覆盖层、估算兜底、Agent 绑定解析（不自动猜默认）与自定义模型 ID 校验。
 - `src/worker.ts`：`fleet.*` 请求处理、状态组装、一键派活。
 - `src/panel.tsx`：Orca components 面板。
 - `src/test-support/fixtures.ts`：测试夹具。

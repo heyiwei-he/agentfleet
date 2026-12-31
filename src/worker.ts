@@ -20,7 +20,7 @@ import type {
 } from '../contracts/types'
 import { BUILTIN_SCORES } from './capability/builtin-scores'
 import { loadCatalog } from './capability/catalog'
-import { isLaunchableAgentKind, resolveEffectiveBindings } from './capability/defaults'
+import { isLaunchableAgentKind, normalizeModelId, resolveEffectiveBindings } from './capability/defaults'
 import { defaultFetch } from './capability/io'
 import type { FetchLike, KVStore } from './capability/io'
 import { isScoreValue, isValidScore, loadScores } from './capability/scores'
@@ -220,7 +220,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     for (const a of ws.agents) {
       if (a.agentKind && !connectedKinds.includes(a.agentKind)) connectedKinds.push(a.agentKind)
     }
-    const effectiveBindings = resolveEffectiveBindings(storedBindings, connectedKinds, new Set(Object.keys(tableModels)))
+    const effectiveBindings = resolveEffectiveBindings(storedBindings, connectedKinds)
 
     const bindingsByModel = new Map<string, string[]>()
     for (const kind of Object.keys(effectiveBindings).sort()) {
@@ -408,9 +408,13 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (modelId !== null && (typeof modelId !== 'string' || !modelId)) {
       throw codedError('invalid_input', 'modelId 必须是非空字符串或 null')
     }
+    const normalized = modelId === null ? null : normalizeModelId(modelId)
+    if (modelId !== null && !normalized) {
+      throw codedError('invalid_input', 'modelId 需形如 provider/model（例如 openai/gpt-6.1-sol），且不能包含空格')
+    }
     const map = await readStoredBindings()
-    // 存 '' 表示用户显式选了「未绑定」，覆盖默认映射；null 也是取消绑定（同 ''）
-    map[agentKind] = modelId === null ? '' : modelId
+    // 存 '' 表示用户显式选了「未绑定」；只有用户显式选择的非空绑定才会进候选池
+    map[agentKind] = normalized === null ? '' : normalized
     await kv.set(STORAGE_KEYS.agentBindings, map as unknown as JsonValue)
     const built = await buildState()
     postChanged(built.state)

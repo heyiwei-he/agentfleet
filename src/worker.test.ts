@@ -79,7 +79,11 @@ const DEFAULT_RESULTS: Record<string, unknown> = {
 
 function baseHostOptions(extra: Record<string, unknown> = {}): Record<string, unknown> {
   return {
-    storage: { [STORAGE_KEYS.catalogCache]: CACHED_CATALOG },
+    storage: {
+      [STORAGE_KEYS.catalogCache]: CACHED_CATALOG,
+      // 测试夹具：显式保存的绑定（插件不再自动猜默认模型）
+      [STORAGE_KEYS.agentBindings]: { claude: 'anthropic/claude-sonnet-5-6', codex: 'openai/gpt-6.1-sol' }
+    },
     settings: { scoresUrl: '' },
     results: DEFAULT_RESULTS,
     ...extra
@@ -104,7 +108,7 @@ afterEach(() => {
 })
 
 describe('fleet.getState 与离线回退', () => {
-  test('断网启动：catalog 用缓存（标 offline + 缓存日期），scores 未配置 scoresUrl 用内置版，默认绑定生效', async () => {
+  test('断网启动：catalog 用缓存（标 offline + 缓存日期），scores 未配置 scoresUrl 用内置版，显式保存的绑定生效', async () => {
     const host = hostOf()
     const worker = await mountWorker(main, { host })
     const state = (await worker.request('fleet.getState')) as FleetState
@@ -120,7 +124,7 @@ describe('fleet.getState 与离线回退', () => {
     assert.equal(state.scoresStatus.offline, true)
     assert.equal(state.scoresStatus.error, null)
     assert.equal(state.scoresUrl, null)
-    // 默认绑定：claude → claude-sonnet-5-6，codex → gpt-6.1-sol
+    // storage 里显式保存的绑定生效：claude → claude-sonnet-5-6，codex → gpt-6.1-sol
     assert.equal(state.agentBindings.claude, 'anthropic/claude-sonnet-5-6')
     assert.equal(state.agentBindings.codex, 'openai/gpt-6.1-sol')
     assert.equal(state.models.length, 2)
@@ -140,7 +144,11 @@ describe('fleet.getState 与离线回退', () => {
   })
 
   test('联网成功：拉 models.dev 写缓存，origin=remote；refresh 时重新拉取', async () => {
-    const host = hostOf({ storage: {} })
+    const host = hostOf({
+      storage: {
+        [STORAGE_KEYS.agentBindings]: { claude: 'anthropic/claude-sonnet-5-6', codex: 'openai/gpt-6.1-sol' }
+      }
+    })
     let hits = 0
     stubFetch((url) => {
       if (url === 'https://models.dev/api.json') {
@@ -214,7 +222,11 @@ describe('fleet.getState 与离线回退', () => {
   })
 
   test('catalog 缓存也没有且断网：origin=empty，仍能用内置评分表工作', async () => {
-    const host = hostOf({ storage: {} })
+    const host = hostOf({
+      storage: {
+        [STORAGE_KEYS.agentBindings]: { claude: 'anthropic/claude-sonnet-5-6', codex: 'openai/gpt-6.1-sol' }
+      }
+    })
     const worker = await mountWorker(main, { host })
     const state = (await worker.request('fleet.getState')) as FleetState
     assert.equal(state.catalogStatus.origin, 'empty')
@@ -223,10 +235,41 @@ describe('fleet.getState 与离线回退', () => {
     assert.equal(state.models[0].name, 'anthropic/claude-sonnet-5-6') // 没有 catalog 规格时名字回退 modelId
     await worker.deactivate()
   })
+
+  test('没有在 storage 里绑定模型的 Agent 不自动套默认模型、不进候选池；绑定自定义模型 ID 后按估算参与', async () => {
+    const host = hostOf({ storage: { [STORAGE_KEYS.catalogCache]: CACHED_CATALOG } })
+    const worker = await mountWorker(main, { host })
+    const state = (await worker.request('fleet.getState')) as FleetState
+    // 已连接 claude / codex，但用户没选过模型 → 不猜默认
+    assert.equal(state.agents.length, 2)
+    assert.deepEqual(state.agentBindings, {})
+    assert.equal(state.models.length, 0)
+    assert.equal(host.data().storage[STORAGE_KEYS.agentBindings], undefined)
+    let rec = (await worker.request('fleet.recommend', { goal: '写个脚本', difficulty: 3 })) as AssignmentResult
+    assert.equal(rec.mode, 'no-candidate')
+
+    // 用户显式绑定一个不在评分表里的自定义模型（opencode2 常用开放模型同理）
+    const after = (await worker.request('fleet.setAgentBinding', {
+      agentKind: 'codex',
+      modelId: '  openai/custom-model  '
+    })) as FleetState
+    assert.equal(after.agentBindings.codex, 'openai/custom-model')
+    assert.equal(after.models.length, 1)
+    assert.equal(after.models[0].estimated, true)
+    assert.deepEqual(after.models[0].agentKinds, ['codex'])
+    rec = (await worker.request('fleet.recommend', { goal: '写个脚本', difficulty: 3 })) as AssignmentResult
+    assert.equal(rec.mode, 'single-model')
+    assert.equal(rec.primary?.modelId, 'openai/custom-model')
+
+    // 形状不对的自定义模型 ID 被拒绝
+    await assert.rejects(() => worker.request('fleet.setAgentBinding', { agentKind: 'codex', modelId: 'gpt-no-slash' }))
+    await assert.rejects(() => worker.request('fleet.setAgentBinding', { agentKind: 'codex', modelId: 'openai/gpt 6' }))
+    await worker.deactivate()
+  })
 })
 
 describe('set* 写入 storage 并推送 fleet.changed', () => {
-  test('setAgentBinding：改绑、取消绑定（显式空串覆盖默认）、立即生效', async () => {
+  test('setAgentBinding：改绑、取消绑定（显式空串 = 不绑定）、立即生效', async () => {
     const host = hostOf()
     const worker = await mountWorker(main, { host })
     await worker.request('fleet.getState')
@@ -245,7 +288,7 @@ describe('set* 写入 storage 并推送 fleet.changed', () => {
     const unbound = (await worker.request('fleet.setAgentBinding', { agentKind: 'claude', modelId: null })) as FleetState
     assert.equal(Object.prototype.hasOwnProperty.call(unbound.agentBindings, 'claude'), false)
     assert.equal(unbound.models.some((m) => m.modelId === 'anthropic/claude-sonnet-5-6'), false)
-    // codex 默认绑定仍在
+    // codex 在夹具 storage 里显式保存的绑定不受影响
     assert.equal(unbound.agentBindings.codex, 'openai/gpt-6.1-sol')
     await worker.deactivate()
   })
