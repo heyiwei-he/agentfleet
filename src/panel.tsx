@@ -1,54 +1,671 @@
-// No build step: Orca strips the types and compiles the JSX when the panel loads.
+// AgentFleet 面板（components 面板，无 DOM、无 hook、由 Orca 宿主按主题绘制）。
+// 数据与动作全部走 contracts/protocol.ts 声明的 fleet.* 请求；状态通过 fleet.changed 推送同步。
 import {
   atom,
   Badge,
   Button,
+  Callout,
+  Card,
+  EmptyState,
   Heading,
+  Input,
   plugin,
   read,
   Row,
+  Select,
   set,
+  Spinner,
   Stack,
   Text,
+  Textarea,
   update,
   type PanelContext
 } from 'orca'
+import type { AssignmentResult, RoleAssignment } from '../contracts/assignment'
+import type { DispatchResult } from '../contracts/protocol'
+import type { Difficulty, FleetState, ModelScore, ModelView, ScoreDimension } from '../contracts/types'
 
-/** What the worker last reported; null until it answers. */
-const total = atom<number | null>(null)
-/** A keyed atom: `persist: 'plugin'` keeps it across panel runs. */
-const step = atom('step', 1, { persist: 'plugin' })
+/** 评分表 / 目录 / 用户操作后的最新状态；null 表示首次加载还没回来。 */
+const fleetState = atom<FleetState | null>(null)
+/** 读取或写入状态的错误提示。 */
+const loadError = atom<string | null>(null)
+/** 目标一句话（持久化，跨面板保留）。 */
+const goalAtom = atom<string>('agentfleet.goal', '', { persist: 'plugin' })
+/** 任务难度（持久化为字符串，Select 用）。 */
+const difficultyAtom = atom<string>('agentfleet.difficulty', '3', { persist: 'plugin' })
+/** 最近一次生成的分工推荐（派活失败时必须保留）。 */
+const recommendation = atom<AssignmentResult | null>(null)
+const recommendError = atom<string | null>(null)
+const recommending = atom(false)
+const dispatching = atom(false)
+const refreshKind = atom<'catalog' | 'scores' | null>(null)
+type DispatchOutcome =
+  | { kind: 'done'; result: DispatchResult }
+  | { kind: 'rejected'; message: string }
+const dispatchOutcome = atom<DispatchOutcome | null>(null)
+/** 额度权重输入草稿：modelId → 字符串（提交成功后清掉）。 */
+const quotaDrafts = atom<Record<string, string>>({})
+/** 四维分输入草稿：`${modelId}:${dim}` → 字符串。 */
+const scoreDrafts = atom<Record<string, string>>({})
 
-async function add(): Promise<void> {
-  // Typed by src/protocol.ts; starts the worker if it is not running.
-  const answer = await plugin.request('counter.add', { by: read(step) })
-  set(total, answer.total)
+const SCORE_DIMS: { dim: ScoreDimension; label: string }[] = [
+  { dim: 'reasoning', label: '推理' },
+  { dim: 'coding', label: '编码' },
+  { dim: 'speed', label: '速度' },
+  { dim: 'costTier', label: '成本档位' }
+]
+
+/** Select 的选项值不能是空串（Orca 会判为非法选项），用哨兵值表示「未绑定 / 自动」。 */
+const UNBOUND_OPTION = '__none__'
+const AUTO_OPTION = '__auto__'
+
+const DIFFICULTY_OPTIONS = [
+  { value: '1', label: '1（很简单）' },
+  { value: '2', label: '2（简单）' },
+  { value: '3', label: '3（一般，默认）' },
+  { value: '4', label: '4（困难）' },
+  { value: '5', label: '5（很难）' }
+]
+
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err)
 }
 
-/** Runs once before the first render; what it pushes to `subscriptions` ends with the panel. */
+function originText(m: ModelView): string {
+  if (m.hasOverride) return '已覆盖'
+  if (m.estimated) return '估算'
+  return m.scoreOrigin === 'github' ? 'GitHub 评分' : '内置评分'
+}
+
+function originTone(m: ModelView): 'neutral' | 'accent' | 'warning' {
+  if (m.hasOverride) return 'accent'
+  if (m.estimated) return 'warning'
+  return 'neutral'
+}
+
+function scoresStatusText(s: FleetState): { text: string; tone: 'neutral' | 'success' | 'warning' | 'danger' } {
+  const st = s.scoresStatus
+  if (st.origin === 'github' && !st.offline) {
+    return { text: `评分表：GitHub 最新（更新于 ${st.updatedAt ?? '未知'}）`, tone: 'success' }
+  }
+  if (st.origin === 'github' && st.offline) {
+    return {
+      text: `评分表：GitHub 缓存（更新于 ${st.updatedAt ?? '未知'}，离线：${st.error ?? '拉取失败'}）`,
+      tone: 'warning'
+    }
+  }
+  if (st.error) {
+    return {
+      text: `评分表：内置版兜底（更新于 ${st.updatedAt ?? '未知'}，拉取失败：${st.error}）`,
+      tone: 'warning'
+    }
+  }
+  return { text: `评分表：仓库内置版（更新于 ${st.updatedAt ?? '未知'}，未配置 scoresUrl）`, tone: 'neutral' }
+}
+
+function catalogStatusText(s: FleetState): { text: string; tone: 'neutral' | 'success' | 'warning' | 'danger' } {
+  const st = s.catalogStatus
+  if (st.origin === 'remote') {
+    return { text: `模型目录：models.dev 在线（${st.cacheDate ?? '今天'}）`, tone: 'success' }
+  }
+  if (st.origin === 'cache') {
+    return { text: `模型目录：离线缓存（缓存日期 ${st.cacheDate ?? '未知'}；${st.error ?? '拉取失败'}）`, tone: 'warning' }
+  }
+  return { text: `模型目录：暂无（${st.error ?? '未拉取'}）`, tone: 'danger' }
+}
+
+function sharedLabel(r: RoleAssignment): string {
+  if (r.role === 'primary' && r.sharedWith.length > 0) return '兼任工、审'
+  if (r.sharedWith.includes('primary')) return '由主兼任'
+  return '兼任'
+}
+
+function roleLabel(role: 'primary' | 'worker' | 'reviewer'): string {
+  return role === 'primary' ? '主 · 规划验收' : role === 'worker' ? '工 · 干活' : '审 · 复核'
+}
+
+async function loadState(refresh = false): Promise<void> {
+  try {
+    const state = await plugin.request('fleet.getState', refresh ? { refresh: true } : undefined)
+    set(fleetState, state)
+    set(loadError, null)
+  } catch (err) {
+    set(loadError, errorText(err))
+  }
+}
+
+async function onRefresh(which: 'catalog' | 'scores'): Promise<void> {
+  set(refreshKind, which)
+  try {
+    const state =
+      which === 'catalog'
+        ? await plugin.request('fleet.refreshCatalog', undefined)
+        : await plugin.request('fleet.refreshScores', undefined)
+    set(fleetState, state)
+    set(loadError, null)
+  } catch (err) {
+    set(loadError, errorText(err))
+  } finally {
+    set(refreshKind, null)
+  }
+}
+
+async function onRecommend(): Promise<void> {
+  const goal = read(goalAtom).trim()
+  if (!goal) {
+    set(recommendError, '请先输入目标')
+    return
+  }
+  const difficulty = Number(read(difficultyAtom)) as Difficulty
+  set(recommending, true)
+  set(recommendError, null)
+  try {
+    const result = await plugin.request('fleet.recommend', { goal, difficulty })
+    set(recommendation, result)
+    set(dispatchOutcome, null)
+  } catch (err) {
+    set(recommendError, errorText(err))
+  } finally {
+    set(recommending, false)
+  }
+}
+
+async function onDispatch(): Promise<void> {
+  const rec = read(recommendation)
+  const goal = read(goalAtom).trim()
+  const difficulty = Number(read(difficultyAtom)) as Difficulty
+  if (!rec || !goal) return
+  set(dispatching, true)
+  try {
+    const result = await plugin.request('fleet.dispatch', { goal, difficulty, result: rec })
+    set(dispatchOutcome, { kind: 'done', result })
+    // 失败也保留推荐结果：不修改 recommendation
+  } catch (err) {
+    set(dispatchOutcome, { kind: 'rejected', message: errorText(err) })
+  } finally {
+    set(dispatching, false)
+  }
+}
+
+async function onLockChange(modelId: string): Promise<void> {
+  try {
+    const state = await plugin.request('fleet.setLockedPrimary', { modelId: modelId || null })
+    set(fleetState, state)
+    set(loadError, null)
+  } catch (err) {
+    set(loadError, errorText(err))
+  }
+}
+
+async function onBindingChange(agentKind: string, modelId: string): Promise<void> {
+  try {
+    const state = await plugin.request('fleet.setAgentBinding', { agentKind, modelId: modelId || null })
+    set(fleetState, state)
+    set(loadError, null)
+  } catch (err) {
+    set(loadError, errorText(err))
+  }
+}
+
+async function onQuotaInput(modelId: string, raw: string): Promise<void> {
+  update(quotaDrafts, (d) => ({ ...d, [modelId]: raw }))
+  const trimmed = raw.trim()
+  if (trimmed === '') return
+  const n = Number(trimmed)
+  if (!Number.isFinite(n) || n < 0 || n > 100) return
+  try {
+    const state = await plugin.request('fleet.setQuotaWeight', { modelId, weight: n })
+    set(fleetState, state)
+    update(quotaDrafts, (d) => {
+      const next = { ...d }
+      delete next[modelId]
+      return next
+    })
+  } catch (err) {
+    set(loadError, errorText(err))
+  }
+}
+
+async function onQuotaSubmit(modelId: string, raw: string): Promise<void> {
+  const trimmed = raw.trim()
+  if (trimmed === '') {
+    // 清空 = 恢复默认 100%
+    try {
+      const state = await plugin.request('fleet.setQuotaWeight', { modelId, weight: null })
+      set(fleetState, state)
+      update(quotaDrafts, (d) => {
+        const next = { ...d }
+        delete next[modelId]
+        return next
+      })
+    } catch (err) {
+      setLoadErrorFrom(err)
+    }
+    return
+  }
+  await onQuotaInput(modelId, raw)
+}
+
+function setLoadErrorFrom(err: unknown): void {
+  set(loadError, errorText(err))
+}
+
+async function onScoreInput(model: ModelView, dim: ScoreDimension, raw: string): Promise<void> {
+  const key = `${model.modelId}:${dim}`
+  update(scoreDrafts, (d) => ({ ...d, [key]: raw }))
+  const trimmed = raw.trim()
+  if (!/^\d+$/.test(trimmed)) return
+  const n = Number(trimmed)
+  if (n < 1 || n > 10) return
+  const scores: ModelScore = { ...model.scores, [dim]: n }
+  try {
+    const state = await plugin.request('fleet.setOverride', { modelId: model.modelId, scores })
+    set(fleetState, state)
+    update(scoreDrafts, (d) => {
+      const next = { ...d }
+      delete next[key]
+      return next
+    })
+  } catch (err) {
+    set(loadError, errorText(err))
+  }
+}
+
+async function onClearOverride(modelId: string): Promise<void> {
+  try {
+    const state = await plugin.request('fleet.clearOverride', { modelId })
+    set(fleetState, state)
+  } catch (err) {
+    setLoadErrorFrom(err)
+  }
+}
+
+function quotaValue(modelId: string, fallback: number): string {
+  const drafts = read(quotaDrafts)
+  return Object.prototype.hasOwnProperty.call(drafts, modelId) ? drafts[modelId] : String(fallback)
+}
+
+function scoreValue(model: ModelView, dim: ScoreDimension): string {
+  const drafts = read(scoreDrafts)
+  const key = `${model.modelId}:${dim}`
+  return Object.prototype.hasOwnProperty.call(drafts, key) ? drafts[key] : String(model.scores[dim])
+}
+
+/** Runs once before the first render; 订阅 worker 推送并在关闭时释放。 */
 export function setup(ctx: PanelContext): void {
-  ctx.subscriptions.push(plugin.on('counter.changed', (payload) => set(total, payload.total)))
-  void plugin.request('counter.get').then((answer) => set(total, answer.total))
+  ctx.subscriptions.push(
+    plugin.on('fleet.changed', (payload) => {
+      set(fleetState, payload.state)
+    })
+  )
+  void loadState()
 }
 
 export default function Panel() {
-  const value = read(total)
-  const by = read(step)
-  return (
-    <Stack gap="md">
-      <Row justify="between">
-        <Heading>Counter</Heading>
-        <Badge tone="accent">{value === null ? '-' : value}</Badge>
-      </Row>
-      <Row gap="xs">
-        <Button onPress={add}>Add {by}</Button>
-        <Button variant="ghost" onPress={() => update(step, (n) => (n === 1 ? 10 : 1))}>
-          Step {by === 1 ? 10 : 1}
-        </Button>
+  const state = read(fleetState)
+  const rec = read(recommendation)
+  const goal = read(goalAtom)
+  const difficulty = read(difficultyAtom)
+  const busy = read(recommending)
+  const dispatchingNow = read(dispatching)
+  const outcome = read(dispatchOutcome)
+  const err = read(loadError)
+
+  const header = (
+    <Stack gap="xs">
+      <Row justify="between" align="center" wrap gap="sm">
+        <Heading>AgentFleet · 模型分工</Heading>
+        <Row gap="xs" align="center" wrap>
+          <Button
+            variant="ghost"
+            size="sm"
+            icon="refresh"
+            disabled={read(refreshKind) !== null}
+            onPress={() => void onRefresh('catalog')}
+          >
+            {read(refreshKind) === 'catalog' ? '刷新目录中…' : '刷新目录'}
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            icon="refresh"
+            disabled={read(refreshKind) !== null}
+            onPress={() => void onRefresh('scores')}
+          >
+            {read(refreshKind) === 'scores' ? '刷新评分表中…' : '刷新评分表'}
+          </Button>
+        </Row>
       </Row>
       <Text muted size="xs">
-        src/worker.ts keeps the total in storage. Edit either file and save: Orca reloads it.
+        读取 Orca 里已连接的 Agent 与模型，按「强模型规划验收、高性价比模型干活、中档模型复核」推荐分工，点一下就把提示词派给主 Agent。调度仍由 Orca 现有编排负责。
       </Text>
+    </Stack>
+  )
+
+  if (!state) {
+    return (
+      <Stack gap="md">
+        {header}
+        {err ? (
+          <Callout tone="danger" title="读取状态失败">
+            {err}
+          </Callout>
+        ) : (
+          <Row gap="sm" align="center">
+            <Spinner label="正在读取已连接 Agent、模型目录与评分表…" labelHidden />
+            <Text muted size="sm">正在读取已连接 Agent、模型目录与评分表…</Text>
+          </Row>
+        )}
+      </Stack>
+    )
+  }
+
+  const scoresText = scoresStatusText(state)
+  const catalogText = catalogStatusText(state)
+  const connectedKinds: string[] = []
+  for (const a of state.agents) {
+    if (a.agentKind && !connectedKinds.includes(a.agentKind)) connectedKinds.push(a.agentKind)
+  }
+  connectedKinds.sort()
+  const lockedId = state.lockedPrimaryModelId ?? ''
+  const lockOptions = [
+    { value: AUTO_OPTION, label: '自动选择（推理最高）' },
+    ...state.catalog.map((m) => ({
+      value: m.modelId,
+      label: `${m.name}（推理 ${m.scores.reasoning}${m.estimated ? '，估算' : ''}）`
+    }))
+  ]
+
+  return (
+    <Stack gap="md">
+      {header}
+
+      <Row gap="xs" wrap align="center">
+        <Badge tone={scoresText.tone}>{scoresText.text}</Badge>
+        <Badge tone={catalogText.tone}>{catalogText.text}</Badge>
+        <Badge tone={state.workspaceId ? 'neutral' : 'warning'}>
+          {state.workspaceId ? `工作区：${state.workspaceId}` : '未获取到聚焦工作区（派活前需打开工作区）'}
+        </Badge>
+      </Row>
+
+      {err && (
+        <Callout tone="danger" title="操作失败">
+          {err}
+        </Callout>
+      )}
+
+      <Card title="1. 目标与分工">
+        <Stack gap="sm">
+          <Textarea
+            label="目标"
+            rows={2}
+            value={goal}
+            placeholder="一句话说清要做什么，例如：给项目加一个导出 CSV 的脚本并写单元测试"
+            onChange={(v) => set(goalAtom, v)}
+          />
+          <Row gap="sm" wrap align="end">
+            <Select
+              label="任务难度"
+              value={difficulty}
+              options={DIFFICULTY_OPTIONS}
+              onChange={(v) => set(difficultyAtom, v)}
+            />
+            <Select
+              label="锁定主模型"
+              value={lockedId || AUTO_OPTION}
+              options={lockOptions}
+              onChange={(v) => void onLockChange(v === AUTO_OPTION ? '' : v)}
+            />
+            <Button icon="zap" onPress={() => void onRecommend()} disabled={busy}>
+              {busy ? '生成中…' : '生成分工'}
+            </Button>
+          </Row>
+          {read(recommendError) && (
+            <Callout tone="danger" title="生成分工失败">
+              {read(recommendError)}
+            </Callout>
+          )}
+        </Stack>
+      </Card>
+
+      <Card title="2. 分工推荐">
+        {!rec ? (
+          <Text muted size="sm">
+            还没有推荐：填好目标并点「生成分工」，会按当前已连接的 Agent、绑定的模型、四维分与额度权重算出主 / 工 / 审。
+          </Text>
+        ) : (
+          <Stack gap="sm">
+            <Text size="sm" weight="medium">
+              {rec.summary}
+            </Text>
+
+            {rec.primary && rec.worker && rec.reviewer ? (
+              <Stack gap="sm">
+                {(
+                  [
+                    ['primary', rec.primary],
+                    ['worker', rec.worker],
+                    ['reviewer', rec.reviewer]
+                  ] as const
+                ).map(([role, r]) => (
+                  <Stack gap="xs">
+                    <Row justify="between" align="center" wrap gap="sm">
+                      <Row gap="xs" align="center" wrap>
+                        <Badge tone={role === 'primary' ? 'accent' : role === 'worker' ? 'success' : 'warning'}>
+                          {roleLabel(role)}
+                        </Badge>
+                        <Text weight="semibold">{r.name}</Text>
+                        {r.sharedWith.length > 0 && <Badge tone="warning">{sharedLabel(r)}</Badge>}
+                        {r.locked && <Badge tone="accent">已锁定</Badge>}
+                        {r.estimated && <Badge tone="warning">估算分</Badge>}
+                      </Row>
+                      <Row gap="sm" align="center" wrap>
+                        <Text size="xs" muted>
+                          推理 {r.scores.reasoning} · 编码 {r.scores.coding} · 速度 {r.scores.speed} · 成本档位{' '}
+                          {r.scores.costTier}
+                        </Text>
+                        <Input
+                          label={role === 'primary' ? '主角色额度权重' : role === 'worker' ? '工角色额度权重' : '审角色额度权重'}
+                          labelHidden
+                          type="text"
+                          value={quotaValue(r.modelId, r.quotaWeight)}
+                          placeholder="0–100"
+                          onChange={(v) => void onQuotaInput(r.modelId, v)}
+                          onSubmit={(v) => void onQuotaSubmit(r.modelId, v)}
+                        />
+                        <Text size="xs" muted>
+                          % 额度
+                        </Text>
+                      </Row>
+                    </Row>
+                    <Text size="sm">{r.reason}</Text>
+                    <Text size="xs" muted>
+                      {r.modelId} · Agent：{r.agentKind ?? '未绑定'}
+                      {r.terminalId ? ` · 终端：${r.terminalId}` : ''}
+                    </Text>
+                  </Stack>
+                ))}
+              </Stack>
+            ) : (
+              <Callout tone="danger" title="无法分工">
+                没有可用候选：请确认有已连接的 Agent 并为其绑定了模型，且额度权重/难度允许分工（见下方提示）。
+              </Callout>
+            )}
+
+            {rec.excluded.length > 0 && (
+              <Text size="sm" tone="warning">
+                额度硬排除（&lt; 5%）：{rec.excluded.map((e) => `${e.name}（${e.quotaWeight}%）`).join('、')}
+              </Text>
+            )}
+            {rec.workerIneligible.length > 0 && (
+              <Text size="sm" muted>
+                难度 {rec.difficulty} 不能当工：{rec.workerIneligible
+                  .map((e) => `${e.name}（编码 ${e.coding} 低于中位数 ${e.medianCoding}）`)
+                  .join('、')}
+              </Text>
+            )}
+
+            {rec.notices.map((n) => (
+              <Callout tone={n.tone === 'info' ? 'neutral' : n.tone}>{n.text}</Callout>
+            ))}
+
+            <Row gap="sm" align="center" wrap>
+              <Button icon="play" onPress={() => void onDispatch()} disabled={dispatchingNow || !rec.primary}>
+                {dispatchingNow ? '派活中…' : '一键派活'}
+              </Button>
+              <Text size="xs" muted>
+                {rec.primary
+                  ? `把目标与分工提示词发给主 Agent（${rec.primary.agentKind ?? '未绑定'} · ${rec.primary.name}），由它按分工继续编排。`
+                  : '没有可派活的主 Agent。'}
+              </Text>
+            </Row>
+
+            {outcome && outcome.kind === 'done' && outcome.result.ok && (
+              <Callout tone="success" title="已派活">
+                已派活给 {outcome.result.primaryAgent}（主模型 {outcome.result.primaryModelId}），新终端：
+                {outcome.result.terminalId ?? '（未返回）'}。可在 Orca 终端查看主 Agent 的拆解与验收清单。
+              </Callout>
+            )}
+            {outcome && outcome.kind === 'done' && !outcome.result.ok && outcome.result.error && (
+              <Callout tone="danger" title="派活失败（推荐结果已保留）">
+                {outcome.result.error.hint}（错误码 {outcome.result.error.code}：{outcome.result.error.message}
+                {outcome.result.error.retryable ? '；可稍后重试' : ''}
+                {outcome.result.error.retryAfterMs !== null
+                  ? `；约 ${Math.ceil(outcome.result.error.retryAfterMs / 1000)} 秒后可重试`
+                  : ''}
+                ）
+              </Callout>
+            )}
+            {outcome && outcome.kind === 'rejected' && (
+              <Callout tone="danger" title="派活请求失败（推荐结果已保留）">
+                {outcome.message}
+              </Callout>
+            )}
+          </Stack>
+        )}
+      </Card>
+
+      <Card title="3. 已连接 Agent → 所用模型">
+        {state.agents.length === 0 ? (
+          <EmptyState
+            title="Orca 当前工作区没有已连接的 Agent"
+            description="先在 Orca 里打开一个工作区并启动至少一个 Agent；再回到这里为它选择所用模型。"
+            icon="agent"
+          />
+        ) : (
+          <Stack gap="sm">
+            <Text size="xs" muted>
+              同一类型的 Agent 共用一条「所用模型」绑定；未绑定模型的 Agent 不会进入候选池。默认值是按常见用法猜的，可直接改。
+            </Text>
+            {connectedKinds.map((kind) => {
+              const agents = state.agents.filter((a) => a.agentKind === kind)
+              const titles = agents.map((a) => a.title || a.terminalId || '未命名').join('、')
+              const states = agents.map((a) => a.state).join('、')
+              const binding = state.agentBindings[kind] ?? ''
+              return (
+                <Stack gap="xs">
+                  <Text size="sm" weight="medium">
+                    {kind} × {agents.length}
+                  </Text>
+                  <Text size="xs" muted>
+                    {titles}（{states}）
+                  </Text>
+                  <Select
+                    label={`所用模型：${kind}`}
+                    value={binding || UNBOUND_OPTION}
+                    options={[
+                      { value: UNBOUND_OPTION, label: '未绑定（不进入候选池）' },
+                      ...state.catalog.map((m) => ({
+                        value: m.modelId,
+                        label: `${m.name} · ${m.modelId}${m.estimated ? '（估算）' : ''}`
+                      }))
+                    ]}
+                    onChange={(v) => void onBindingChange(kind, v === UNBOUND_OPTION ? '' : v)}
+                  />
+                </Stack>
+              )
+            })}
+            {state.agents.some((a) => !a.agentKind) && (
+              <Text size="xs" muted>
+                另有 {state.agents.filter((a) => !a.agentKind).length} 个终端不是可识别的 Agent，已忽略。
+              </Text>
+            )}
+          </Stack>
+        )}
+      </Card>
+
+      <Card title="4. 模型列表（已连接 Agent 绑定的模型）">
+        {state.models.length === 0 ? (
+          <Text muted size="sm">
+            还没有已绑定的模型：在上方为已连接的 Agent 选择「所用模型」后，这里会出现它的四维分、额度权重与估算标注。
+          </Text>
+        ) : (
+          <Stack gap="sm">
+            {state.models.map((m) => (
+              <Stack gap="xs">
+                <Row justify="between" align="center" wrap gap="sm">
+                  <Row gap="xs" align="center" wrap>
+                    <Text weight="semibold">{m.name}</Text>
+                    <Badge tone={originTone(m)}>{originText(m)}</Badge>
+                    {m.estimated && <Badge tone="warning">估算分</Badge>}
+                    <Text size="xs" muted>
+                      {m.modelId}
+                    </Text>
+                  </Row>
+                  <Row gap="xs" align="center" wrap>
+                    {SCORE_DIMS.map((d) => (
+                      <Input
+                        label={`${m.name}：${d.label}`}
+                        labelHidden
+                        type="text"
+                        value={scoreValue(m, d.dim)}
+                        onChange={(v) => void onScoreInput(m, d.dim, v)}
+                      />
+                    ))}
+                    <Text size="xs" muted>
+                      推理 / 编码 / 速度 / 成本档位
+                    </Text>
+                    <Input
+                      label={`额度权重：${m.name}`}
+                      labelHidden
+                      type="text"
+                      value={quotaValue(m.modelId, m.quotaWeight)}
+                      placeholder="0–100"
+                      onChange={(v) => void onQuotaInput(m.modelId, v)}
+                      onSubmit={(v) => void onQuotaSubmit(m.modelId, v)}
+                    />
+                    <Text size="xs" muted>
+                      % 额度
+                    </Text>
+                    {m.hasOverride && (
+                      <Button variant="ghost" size="sm" onPress={() => void onClearOverride(m.modelId)}>
+                        恢复评分表
+                      </Button>
+                    )}
+                  </Row>
+                </Row>
+                <Text size="xs" muted>
+                  绑定 Agent：{m.agentKinds.length > 0 ? m.agentKinds.join('、') : '无'} · 额度权重 {m.quotaWeight}%
+                  {m.quotaWeightIsDefault ? '（默认）' : ''}
+                  {m.providerName ? ` · 提供方 ${m.providerName}` : ''}
+                  {m.family ? ` · 系列 ${m.family}` : ''}
+                </Text>
+                {m.estimated && (
+                  <Text size="xs" tone="warning">
+                    {m.estimatedFrom.length > 0
+                      ? `估算自同系列/全表已知模型的最低分：${m.estimatedFrom.join('、')}`
+                      : '无同系列已知模型，按全表最低分估算'}
+                  </Text>
+                )}
+              </Stack>
+            ))}
+            <Text size="xs" muted>
+              四维分 1–10：推理、编码、速度越高越强；成本档位 1=最便宜、10=最贵。额度权重 &lt; 5% 会被硬排除，5%–20%
+              当「工」时排序权重减半。改动会存进本插件的覆盖层/额度权重，不改 data/scores.json。
+            </Text>
+          </Stack>
+        )}
+      </Card>
     </Stack>
   )
 }

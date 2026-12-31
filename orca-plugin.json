@@ -4,6 +4,9 @@
   "name": "AgentFleet",
   "version": "0.1.0",
   "description": "读取 Orca 已连接的 Agent，用社区维护的模型能力表判断谁强谁便宜，推荐「强模型规划验收、高性价比模型干活、中档模型复核」的分工，一键派活。",
+  "repository": "https://github.com/heyiwei-he/agentfleet",
+  "homepage": "https://github.com/heyiwei-he/agentfleet",
+  "license": "MIT",
   "engines": {
     "orca": ">=1.4.248"
   },
@@ -24,10 +27,10 @@
       {
         "key": "scoresUrl",
         "title": "评分表来源（GitHub）",
-        "description": "GitHub 上社区维护的 data/scores.json 原始地址，例如 https://raw.githubusercontent.com/<owner>/agentfleet/main/data/scores.json；留空则只用仓库内置评分表。",
+        "description": "GitHub 上社区维护的 data/scores.json 原始地址，默认取 heyiwei-he/agentfleet 主分支；改成自己的 fork 地址即可用你的评分表，留空则只用仓库内置评分表。",
         "type": "string",
-        "default": "",
-        "placeholder": "https://raw.githubusercontent.com/<owner>/agentfleet/main/data/scores.json"
+        "default": "https://raw.githubusercontent.com/heyiwei-he/agentfleet/main/data/scores.json",
+        "placeholder": "https://raw.githubusercontent.com/heyiwei-he/agentfleet/main/data/scores.json"
       }
     ]
   },
@@ -43,6 +46,9 @@
     },
     {
       "kind": "settings:own"
+    },
+    {
+      "kind": "workspace:read"
     }
   ]
 }

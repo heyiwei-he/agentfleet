@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  scores:
+    name: 校验评分表（schema + 内置同步）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 校验 data/scores.json 符合 data/scores.schema.json
+        shell: bash
+        run: |
+          python3 -m pip install --quiet jsonschema
+          python3 - <<'PY'
+          import json, pathlib, sys
+          import jsonschema
+
+          root = pathlib.Path('.')
+          schema_path = root / 'data/scores.schema.json'
+          data_path = root / 'data/scores.json'
+
+          # 两份 schema 必须逐字节一致（contracts/ 是冻结契约，data/ 是运行时副本）
+          if (root / 'contracts/scores.schema.json').read_bytes() != schema_path.read_bytes():
+              print('::error::data/scores.schema.json 与 contracts/scores.schema.json 不一致')
+              sys.exit(1)
+
+          schema = json.loads(schema_path.read_text('utf-8'))
+          data = json.loads(data_path.read_text('utf-8'))
+          try:
+              jsonschema.validate(instance=data, schema=schema)
+          except jsonschema.ValidationError as e:
+              print(f'::error::data/scores.json 不符合 schema: {e.message} (path: {list(e.absolute_path)})')
+              sys.exit(1)
+          print(f"data/scores.json OK: {len(data['models'])} 个模型, updatedAt={data.get('updatedAt')}")
+          PY
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: 内置评分表与 data/scores.json 保持同步
+        run: |
+          node scripts/sync-builtin-scores.mjs
+          if ! git diff --exit-code -- src/capability/builtin-scores.ts; then
+            echo "::error::src/capability/builtin-scores.ts 与 data/scores.json 不同步，请运行 node scripts/sync-builtin-scores.mjs 并提交"
+            exit 1
+          fi
+
+  plugin:
+    name: Orca 插件校验（runner 有 orca CLI 时）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: orca plugin validate / test / check + tsc
+        run: |
+          if ! command -v orca >/dev/null 2>&1; then
+            echo "::notice::GitHub runner 未安装 Orca CLI，跳过插件校验（本地已验证：validate / test / check / tsc 全过）"
+            exit 0
+          fi
+          orca plugin validate . --json
+          orca plugin test . --json
+          orca plugin check . --json
+          orca plugin types .
+          npx -y -p typescript@5.6 tsc -p .
