@@ -24,6 +24,7 @@ import {
 import type { AssignmentResult, RoleAssignment } from '../contracts/assignment'
 import type { DispatchResult } from '../contracts/protocol'
 import type { Difficulty, FleetState, ModelScore, ModelView, ScoreDimension } from '../contracts/types'
+import type { CcSwitchCandidate, CcSwitchInfo, FleetStateWithCcSwitch } from './capability/ccswitch'
 
 /** 评分表 / 目录 / 用户操作后的最新状态；null 表示首次加载还没回来。 */
 const fleetState = atom<FleetState | null>(null)
@@ -116,14 +117,56 @@ function catalogStatusText(s: FleetState): { text: string; tone: 'neutral' | 'su
   return { text: `模型目录：暂无（${st.error ?? '未拉取'}）`, tone: 'danger' }
 }
 
-function sharedLabel(r: RoleAssignment): string {
-  if (r.role === 'primary' && r.sharedWith.length > 0) return '兼任工、审'
+function sharedLabel(r: RoleAssignment): string {  if (r.role === 'primary' && r.sharedWith.length > 0) return '兼任工、审'
   if (r.sharedWith.includes('primary')) return '由主兼任'
   return '兼任'
 }
 
 function roleLabel(role: 'primary' | 'worker' | 'reviewer'): string {
   return role === 'primary' ? '主 · 规划验收' : role === 'worker' ? '工 · 干活' : '审 · 复核'
+}
+
+/** CC Switch 候选概况 → 顶部提示（undefined 表示旧版 worker 没带该字段，不显示）。 */
+function ccSwitchStatusText(info: CcSwitchInfo | undefined): { text: string; tone: 'neutral' | 'success' | 'warning' } | null {
+  if (!info) return null
+  if (info.status === 'missing') return { text: 'CC Switch：未检测到（下拉改用评分表候选）', tone: 'warning' }
+  if (info.status === 'error') return { text: `CC Switch：读取失败（下拉改用评分表候选）`, tone: 'warning' }
+  const ids = new Set<string>()
+  for (const list of Object.values(info.byAgentKind)) for (const c of list) ids.add(c.modelId)
+  return ids.size > 0
+    ? { text: `CC Switch：已读取 ${ids.size} 个已配置模型`, tone: 'success' }
+    : { text: 'CC Switch：已读取，但当前 Agent 没有对应配置', tone: 'neutral' }
+}
+
+/** 单个 Agent kind 的候选模型与下拉选项：优先 CC Switch 实际配置，没有则退回评分表目录。 */
+function bindingOptions(
+  state: FleetState,
+  info: CcSwitchInfo | undefined,
+  kind: string,
+  binding: string
+): { useCc: boolean; count: number; options: { value: string; label: string }[] } {
+  const ccList: CcSwitchCandidate[] = info && info.status === 'available' ? info.byAgentKind[kind] ?? [] : []
+  const useCc = ccList.length > 0
+  const modelOptions = useCc
+    ? ccList.map((c) => ({
+        value: c.modelId,
+        label: c.name && c.name !== c.modelId ? `${c.name} · ${c.modelId}` : c.modelId
+      }))
+    : state.catalog.map((m) => ({
+        value: m.modelId,
+        label: `${m.name} · ${m.modelId}${m.estimated ? '（估算）' : ''}`
+      }))
+  // 已绑定但不在候选里的值（例如 CC Switch 里后来删了，或之前自定义填过）仍要出现在选项里，
+  // 否则 Select 的 value 不在 options 中会被 Orca 判为非法选项。
+  const extra =
+    binding && !modelOptions.some((o) => o.value === binding)
+      ? [{ value: binding, label: `当前绑定：${binding}` }]
+      : []
+  return {
+    useCc,
+    count: ccList.length,
+    options: [{ value: UNBOUND_OPTION, label: '未绑定（不进入候选池）' }, ...modelOptions, ...extra]
+  }
 }
 
 async function loadState(refresh = false): Promise<void> {
@@ -387,6 +430,7 @@ export default function Panel() {
 
   const scoresText = scoresStatusText(state)
   const catalogText = catalogStatusText(state)
+  const ccText = ccSwitchStatusText((state as FleetStateWithCcSwitch).ccSwitch)
   const connectedKinds: string[] = []
   for (const a of state.agents) {
     if (a.agentKind && !connectedKinds.includes(a.agentKind)) connectedKinds.push(a.agentKind)
@@ -408,6 +452,7 @@ export default function Panel() {
       <Row gap="xs" wrap align="center">
         <Badge tone={scoresText.tone}>{scoresText.text}</Badge>
         <Badge tone={catalogText.tone}>{catalogText.text}</Badge>
+        {ccText && <Badge tone={ccText.tone}>{ccText.text}</Badge>}
         <Badge tone={state.workspaceId ? 'neutral' : 'warning'}>
           {state.workspaceId ? `工作区：${state.workspaceId}` : '未获取到聚焦工作区（派活前需打开工作区）'}
         </Badge>
@@ -581,13 +626,14 @@ export default function Panel() {
           <Stack gap="sm">
             <Text size="xs" muted>
               同一类型的 Agent 共用一条「所用模型」绑定；未绑定模型的 Agent 不会进入候选池，也不会自动猜默认模型。
-              下拉候选来自社区评分表（data/scores.json），只是可评估的模型清单，不代表你已开通或本机拥有——请按你实际使用的模型选择，或用下方自定义模型 ID 绑定任意 provider/model（不在评分表里的会标「估算」）。
+              候选优先来自本机 CC Switch 里该类应用实际配置过的模型（只读模型名，不读密钥）；没读到 CC Switch 时才退回社区评分表目录（data/scores.json），那只是可评估的模型清单，不代表你已开通或本机拥有——也可以直接用下方自定义模型 ID 绑定任意 provider/model（不在评分表里的会标「估算」）。
             </Text>
             {connectedKinds.map((kind) => {
               const agents = state.agents.filter((a) => a.agentKind === kind)
               const titles = agents.map((a) => a.title || a.terminalId || '未命名').join('、')
               const states = agents.map((a) => a.state).join('、')
               const binding = state.agentBindings[kind] ?? ''
+              const pick = bindingOptions(state, (state as FleetStateWithCcSwitch).ccSwitch, kind, binding)
               return (
                 <Stack gap="xs">
                   <Text size="sm" weight="medium">
@@ -599,15 +645,14 @@ export default function Panel() {
                   <Select
                     label={`所用模型：${kind}`}
                     value={binding || UNBOUND_OPTION}
-                    options={[
-                      { value: UNBOUND_OPTION, label: '未绑定（不进入候选池）' },
-                      ...state.catalog.map((m) => ({
-                        value: m.modelId,
-                        label: `${m.name} · ${m.modelId}${m.estimated ? '（估算）' : ''}`
-                      }))
-                    ]}
+                    options={pick.options}
                     onChange={(v) => void onBindingChange(kind, v === UNBOUND_OPTION ? '' : v)}
                   />
+                  <Text size="xs" muted>
+                    {pick.useCc
+                      ? `候选来自 CC Switch 的 ${kind} 对应应用配置（${pick.count} 个模型），只列出你在 CC Switch 里配置过的模型。`
+                      : `未在 CC Switch 里读到 ${kind} 的模型配置，下拉暂用社区评分表候选（不代表你已拥有，请按实际选择或填自定义模型 ID）。`}
+                  </Text>
                   <Row gap="xs" align="end" wrap>
                     <Input
                       label={`自定义模型 ID：${kind}`}

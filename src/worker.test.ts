@@ -5,6 +5,8 @@ import type { CatalogSnapshot, FleetState, ScoresFile } from '../contracts/types
 import type { AssignmentResult } from '../contracts/assignment'
 import { STORAGE_KEYS } from '../contracts/constants'
 import { BUILTIN_SCORES } from './capability/builtin-scores'
+import { setCcSwitchLoader } from './capability/ccswitch'
+import type { CcSwitchInfo } from './capability/ccswitch'
 import type { ModelSpec } from '../contracts/types'
 import * as main from './worker'
 
@@ -99,12 +101,28 @@ function hostOf(extra: Record<string, unknown> = {}) {
   return mockHost(baseHostOptions(merged) as unknown as Parameters<typeof mockHost>[0])
 }
 
+const CC_FIXTURE: CcSwitchInfo = {
+  status: 'available',
+  detail: 'test-db',
+  byAgentKind: {
+    claude: [{ modelId: 'anthropic/claude-opus-5-6', name: 'Claude Opus 5.6', providerId: 'anthropic', providerName: 'Claude' }],
+    codex: [],
+    opencode2: [
+      { modelId: 'qiniu/minimax/minimax-m4', name: 'minimax-m4', providerId: 'qiniu', providerName: 'Qiniu' },
+      { modelId: 'zhipu/glm-5.4', name: 'GLM-5.4', providerId: 'zhipu', providerName: 'Zhipu GLM' }
+    ]
+  }
+}
+
 beforeEach(() => {
   offlineFetch()
+  // 单测不读本机真实 CC Switch 数据库：默认给固定夹具，个别用例可覆盖
+  setCcSwitchLoader(async () => CC_FIXTURE)
 })
 
 afterEach(() => {
   globalThis.fetch = realFetch
+  setCcSwitchLoader(null)
 })
 
 describe('fleet.getState 与离线回退', () => {
@@ -597,6 +615,69 @@ describe('fleet.dispatch 一键派活', () => {
     const host = hostOf()
     const worker = await mountWorker(main, { host })
     await assert.rejects(() => worker.request('fleet.dispatch', { goal: '  ', difficulty: 3, result: {} as AssignmentResult }))
+    await worker.deactivate()
+  })
+})
+
+describe('CC Switch 候选（ccSwitch 扩展字段）', () => {
+  test('getState 带上 ccSwitch；openCode2 绑定 CC Switch 里的模型后以估算分进入候选池', async () => {
+    const host = hostOf({
+      results: {
+        'agents.list': {
+          agents: [
+            { terminalId: 'term-oc', title: 'OpenCode 面板', agent: 'opencode2', state: 'done', stateStartedAt: 1000, sessionId: 's3', task: null }
+          ]
+        }
+      }
+    })
+    const worker = await mountWorker(main, { host })
+    const before = (await worker.request('fleet.getState')) as FleetState & { ccSwitch?: CcSwitchInfo }
+    assert.equal(before.ccSwitch?.status, 'available')
+    assert.deepEqual(
+      before.ccSwitch?.byAgentKind.opencode2.map((c) => c.modelId),
+      ['qiniu/minimax/minimax-m4', 'zhipu/glm-5.4']
+    )
+    assert.equal(before.agentBindings.opencode2, undefined)
+    assert.equal(before.models.length, 0)
+
+    const after = (await worker.request('fleet.setAgentBinding', {
+      agentKind: 'opencode2',
+      modelId: 'qiniu/minimax/minimax-m4'
+    })) as FleetState & { ccSwitch?: CcSwitchInfo }
+    assert.equal(after.agentBindings.opencode2, 'qiniu/minimax/minimax-m4')
+    assert.equal(after.models.length, 1)
+    assert.equal(after.models[0].modelId, 'qiniu/minimax/minimax-m4')
+    assert.equal(after.models[0].estimated, true)
+    assert.equal(after.ccSwitch?.status, 'available')
+    // ccSwitch 只含模型名/id，绝不带 CC Switch 配置里的密钥
+    assert.equal(JSON.stringify(after.ccSwitch).includes('sk-'), false)
+    await worker.deactivate()
+  })
+
+  test('CC Switch 读不到时：ccSwitch 标 missing，状态其余部分照常返回', async () => {
+    setCcSwitchLoader(async (kinds) => ({
+      status: 'missing',
+      detail: 'C:/Users/he/.cc-switch/cc-switch.db',
+      byAgentKind: Object.fromEntries(kinds.map((k) => [k, []]))
+    }))
+    const host = hostOf()
+    const worker = await mountWorker(main, { host })
+    const state = (await worker.request('fleet.getState')) as FleetState & { ccSwitch?: CcSwitchInfo }
+    assert.equal(state.ccSwitch?.status, 'missing')
+    assert.equal(state.agents.length, 2)
+    assert.equal(state.agentBindings.claude, 'anthropic/claude-sonnet-5-6')
+    await worker.deactivate()
+  })
+
+  test('CC Switch 读取器抛错时：统一兜底成 error 状态，不影响 getState', async () => {
+    setCcSwitchLoader(async () => {
+      throw new Error('boom')
+    })
+    const host = hostOf()
+    const worker = await mountWorker(main, { host })
+    const state = (await worker.request('fleet.getState')) as FleetState & { ccSwitch?: CcSwitchInfo }
+    assert.equal(state.ccSwitch?.status, 'error')
+    assert.equal(state.ccSwitch?.detail.includes('boom'), true)
     await worker.deactivate()
   })
 })

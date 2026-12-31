@@ -122,3 +122,15 @@
 - 面板「3. 已连接 Agent → 所用模型」增加说明：候选来自社区评分表，不代表已开通或本机拥有；并新增「自定义模型 ID」输入框 + 「绑定自定义模型」按钮（形状 `provider/model`，不能含空格；不在评分表里的模型走估算并标注）。worker 端 `fleet.setAgentBinding` 同步做形状校验与 trim。
 - 测试：更新 capability / worker / panel 单测（显式绑定夹具、无默认不猜、自定义模型 ID 合法/非法、面板未绑定显示与提示），共 90 个用例全过；`validate` / `check` / `tsc` 全过。
 - 真机重载后：工作区 `测试插件` 里 `opencode2` 已显示「未绑定」，`agentBindings = {}`、`models = 0`；重拍 `docs/panel.png`。
+
+## 后续修订：CC Switch 候选来源（2026-12-31）
+
+用户问「可不可以通过 cc switch 来绑定」。核实与实现：
+
+- 本机装有 CC Switch（`C:\Users\he\AppData\Local\Programs\CC Switch`），数据在 `~\.cc-switch\cc-switch.db`（SQLite）。`opencode` 应用下有 9 个供应商共 16 个模型（pirten/qiniu/zhipu/moi/sybil/scnet/amd/dots/maas）；`codex` 当前供应商有 `model = "deepseek-flash"` + `model_catalog_json`；claude/gemini/grokbuild 只有空官方模板。
+- 真机 worker（trusted-worker，Node v26）实测可读该数据库与本地文件；`node:sqlite` 内置，只读打开即可，不需要新增 Orca 权限（manifest 仍是原来的 5 项）。
+- 新增 `src/capability/ccswitch.ts`：只读 `providers` 表的 `id/app_type/name/settings_config/is_current`，按 `agentKind → app_type` 映射（opencode/opencode2→opencode、codex→codex、claude→claude、gemini→gemini、grok→grokbuild、dsh→dsh）抽取模型 id：opencode/dsh 用 `models` 键拼 `<providerId>/<modelKey>`；codex 取当前配置 `model` + `model_catalog_json` 的 slug；claude/gemini/grok 取当前 env 的模型变量。只输出模型 id/名字（`CcSwitchCandidate`），`settings_config` 里的 API Key 绝不进返回值/storage/日志/面板。
+- worker `buildState` 把结果挂在 `FleetState` 的向后兼容可选扩展字段 `ccSwitch?: CcSwitchInfo` 上（定义在 `src/capability/ccswitch.ts`；**冻结的 `contracts/` 未改动**，是否回写进 contracts v2 待维护者确认）。读不到（未安装/报错）统一降级成 `missing`/`error`，不影响其余状态。
+- 面板：顶部新增徽章（如「CC Switch：已读取 16 个已配置模型」/「未检测到（下拉改用评分表候选）」）；Card 3 每个 Agent 的下拉在有 CC Switch 候选时**只列该应用配置的模型**，并注明「候选来自 CC Switch 的 X 对应应用配置（N 个模型）」；无候选才退回评分表目录并提示；已绑定但不在候选里的值会补一条「当前绑定」选项避免 Select 非法值；自定义模型 ID 入口保留。新增 `src/node-builtins.d.ts` 收窄声明 node:fs/os/path/sqlite 类型（仓库不装 @types/node）。
+- 测试：新增 `src/capability/ccswitch.test.ts`（映射、opencode/dsh 提取、codex 当前供应商+catalog、claude/gemini/grok env 提取、非法 JSON、脱敏不含 key、读取器抛错降级），`worker.test.ts` 加 ccSwitch 夹具与 3 个用例（含 opencode2 绑定 `qiniu/minimax/minimax-m4` 后以估算分进池）、`panel.test.tsx` 加 2 个用例（CC Switch 候选优先/选择发 setAgentBinding；missing/error 退回评分表）。共 **104 个用例全过**，`orca plugin validate` / `check` / `tsc -p .` 全过。
+- 真机重载后 `fleet.getState`：agents=`opencode2`，`agentBindings={}`、`models=0`、`catalog=23`，`ccSwitch.status=available`，`byAgentKind.opencode2` 16 个模型（amd/maas/qiniu/zhipu/dots/moi/pirten/scnet/sybil）；重拍 `docs/panel.png` 可见「CC Switch：已读取 16 个已配置模型」徽章与新说明。

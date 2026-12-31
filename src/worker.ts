@@ -18,6 +18,8 @@ import type {
   ScoresFile,
   ScoresStatus
 } from '../contracts/types'
+import { loadCcSwitchInfo } from './capability/ccswitch'
+import type { FleetStateWithCcSwitch } from './capability/ccswitch'
 import { BUILTIN_SCORES } from './capability/builtin-scores'
 import { loadCatalog } from './capability/catalog'
 import { isLaunchableAgentKind, normalizeModelId, resolveEffectiveBindings } from './capability/defaults'
@@ -221,6 +223,9 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (a.agentKind && !connectedKinds.includes(a.agentKind)) connectedKinds.push(a.agentKind)
     }
     const effectiveBindings = resolveEffectiveBindings(storedBindings, connectedKinds)
+    // 候选来源：本机 CC Switch 里用户实际配置的模型（只读，不含密钥）；与冻结契约 FleetState 的
+    // 向后兼容扩展字段 ccSwitch 一起返回，面板据此给每个 Agent 的「所用模型」下拉列真实候选项。
+    const ccSwitch = await loadCcSwitchInfo(connectedKinds)
 
     const bindingsByModel = new Map<string, string[]>()
     for (const kind of Object.keys(effectiveBindings).sort()) {
@@ -241,7 +246,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     const { models, catalog } = buildViews(ctx, effectiveBindings)
 
-    const state: FleetState = {
+    const state: FleetStateWithCcSwitch = {
       generatedAt: Date.now(),
       workspaceId: ws.workspaceId,
       agents: ws.agents,
@@ -253,7 +258,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       lockedPrimaryModelId,
       scoresStatus: scoresState.status,
       catalogStatus: catalogState.status,
-      scoresUrl
+      scoresUrl,
+      ccSwitch
     }
     return { state, ctx, effectiveBindings }
   }

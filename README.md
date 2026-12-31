@@ -9,7 +9,7 @@
 ## 功能概览
 
 - **读取已连接 Agent**：通过 Orca host API `workspace.readContext` + `agents.list` 取当前聚焦工作区里的 Agent。
-- **Agent → 模型绑定**：Orca 的 `agents.list` 不返回模型名，所以面板给每个已连接的 Agent 一个「所用模型」下拉（绑定存 `orca.storage` 的 `agent.bindings.v1`）；未绑定的 Agent 不进候选池，插件不会自动猜默认模型。下拉候选来自社区评分表，只是可评估的模型清单，不代表你已开通；也可填自定义模型 ID（provider/model）。
+- **Agent → 模型绑定**：Orca 的 `agents.list` 不返回模型名，所以面板给每个已连接的 Agent 一个「所用模型」下拉（绑定存 `orca.storage` 的 `agent.bindings.v1`）；未绑定的 Agent 不进候选池，插件不会自动猜默认模型。下拉候选**优先来自本机 CC Switch 里你实际配置过的模型**（只读 `~/.cc-switch/cc-switch.db`，只取模型 id/名字，不读密钥）；没读到 CC Switch 时才退回社区评分表目录（只是可评估的模型清单，不代表你已开通）；两种情况都可以直接填自定义模型 ID（`provider/model`）。
 - **能力表**：
   - catalog：启动时拉 `https://models.dev/api.json`（规格、价格、上下文长度），缓存到 `catalog.cache.v1`，失败时用上次缓存并标注「离线缓存 + 日期」。
   - 评分：仓库内 `data/scores.json`，每个模型四维分（1–10 整数）：`reasoning` 推理、`coding` 编码、`speed` 速度、`costTier` 成本档位（1=最便宜，10=最贵，用档位不用真实单价）。
@@ -61,12 +61,13 @@ Orca 支持按 Git 仓库地址安装插件（`publisher` 由仓库 owner 决定
 
 - 执行模式：`trusted-worker`（面板 `src/panel.tsx` 运行在沙箱里，不联网；worker `src/worker.ts` 在独立 Node 进程里运行）。
 - **关于网络权限**：Orca 插件的 manifest 没有 network / 域名白名单这一能力项（能力枚举里不存在），网络访问由 `trusted-worker` 进程用本机网络发起。本插件所有远程请求只在 worker 里做，且只请求两处：`https://models.dev/api.json` 和 `scoresUrl`（默认 `https://raw.githubusercontent.com/heyiwei-he/agentfleet/main/data/scores.json`）。面板不发起任何网络请求，插件不上传任何数据、不读取用户项目文件内容。
+- **关于读取 CC Switch**：`trusted-worker` 是独立 Node 进程，用 Node 内置 `node:fs` / `node:sqlite` 以只读方式打开 `~/.cc-switch/cc-switch.db`（不存在就降级为「未检测到」）。这是本地文件读取，**不需要也不会新增 Orca 权限项**（manifest 里没有文件系统权限枚举，权限清单仍是上面 5 项）；不写 CC Switch 数据库、不改任何 CC Switch 配置，`settings_config` 里含 API Key，但只解析出模型 id/名字，密钥不进 `FleetState`、storage、日志或面板。
 - 相比任务书原列的 4 项，多出的 `workspace:read` 是 `agent.launch` 获取 `workspaceId` 的必需项，已经用户确认（详见 `AGENTS_STATUS.md` 冲突 3）。
 
 ## 使用
 
 1. 在 Orca 工作区里启动至少一个 Agent（Claude Code / Codex / Gemini 等），打开 AgentFleet 面板。
-2. 在「已连接的 Agent」区给每个 Agent 选择它实际使用的模型（未绑定则不进候选池，插件不会自动猜默认模型；下拉候选来自评分表，不代表你已开通，也可直接填自定义模型 ID，如 `openai/gpt-6.1-sol`，不在评分表里的会标「估算」）。
+2. 在「已连接的 Agent」区给每个 Agent 选择它实际使用的模型（未绑定则不进候选池，插件不会自动猜默认模型）。如果本机装了 CC Switch，下拉只列出 CC Switch 里该应用实际配置的模型（如 `opencode2` → CC Switch 的 `opencode` 供应商，模型 id 形如 `zhipu/glm-5.4`、`qiniu/minimax/minimax-m4`），面板会标「CC Switch：已读取 N 个已配置模型」；没读到 CC Switch 时退回评分表候选并明确提示。也可直接填自定义模型 ID，如 `openai/gpt-6.1-sol`，不在评分表里的会标「估算」。
 3. 输入目标一句话（例如「做一个贪吃蛇网页游戏」），选难度 1–5（默认 3），点「生成分工」。
 4. 需要时在「分工推荐」里锁定主模型（下拉选具体模型；选「自动选择」解除锁定），或给某模型填额度权重（0–100，手动估算）。
 5. 点「一键派活」把提示词发给主 Agent；失败会在面板显示原因并保留推荐结果。
@@ -104,6 +105,19 @@ Orca 支持按 Git 仓库地址安装插件（`publisher` 由仓库 owner 决定
   2. 重跑同步脚本并检查 `src/capability/builtin-scores.ts` 是否有 diff（没同步直接红）。
 - 插件运行时默认从 `scoresUrl`（`https://raw.githubusercontent.com/heyiwei-he/agentfleet/main/data/scores.json`）拉最新评分表；你可以在插件设置里把它换成自己 fork 的 raw 地址，或者留空只用内置版。拉取失败会回退上次成功的缓存（`scores.github.v1`），再不行就用内置版，面板会标注当前来源（GitHub 最新 / 缓存 / 内置版兜底 / 未配置）。
 
+## 候选模型从哪来（CC Switch 只读，可选）
+
+| 面板里的 Agent kind | 读 CC Switch 的 `app_type` | 怎么取模型 |
+| --- | --- | --- |
+| `opencode` / `opencode2` | `opencode` | 所有供应商的 `settings_config.models` 键，拼成 `<providerId>/<modelKey>`（允许 modelKey 带 `/`） |
+| `dsh` | `dsh` | 同上 |
+| `codex` | `codex` | 当前供应商（`is_current=1`）配置里的 `model` + `model_catalog_json` 文件的 `slug` 列表，拼成 `<model_provider>/<slug>` |
+| `claude` / `gemini` / `grok` | `claude` / `gemini` / `grokbuild` | 当前供应商 `env` 里的模型变量（如 `ANTHROPIC_MODEL`），缺 provider 前缀时补 `anthropic/`、`google/`、`xai/` |
+
+- 没装 CC Switch / 数据库不存在 → 面板徽章「CC Switch：未检测到（下拉改用评分表候选）」；读取失败 → 「CC Switch：读取失败」，都自动退回评分表目录，插件其余功能不受影响。
+- 不在上面的 kind（如 `muse`）或 CC Switch 里没有该应用配置 → 该 Agent 的下拉退回评分表候选。
+- 该字段 `ccSwitch?: CcSwitchInfo` 是 `FleetState` 的向后兼容可选扩展，定义在 `src/capability/ccswitch.ts`；冻结的 `contracts/` 目录未改动（是否回写进 contracts v2 待维护者确认）。
+
 ## 离线与缓存行为
 
 - **catalog**：启动尝试拉 `https://models.dev/api.json`（约 7.5 MB，超时 15 秒），成功后写入 `catalog.cache.v1`；失败用上次缓存并在面板标注「离线缓存（日期）」；完全没有缓存则标「暂无」，但内置评分表仍可用，插件不会崩。Orca 插件 storage 单个值上限 256 KiB，而全量快照约 2.4 MB，所以大快照会自动拆成多块存到 `catalog.cache.v1.chunk.<i>`（主键存 manifest），启动时合并读取；缓存写入失败不影响本次拉到的结果。
@@ -126,7 +140,7 @@ Orca 支持按 Git 仓库地址安装插件（`publisher` 由仓库 owner 决定
 - `data/scores.json`、`data/scores.schema.json`：社区评分表与 schema。
 - `scripts/sync-builtin-scores.mjs`：把 `data/scores.json` 同步为 `src/capability/builtin-scores.ts`。
 - `src/engine/recommend.ts`：纯函数分工引擎 + 单元测试。
-- `src/capability/`：catalog / 评分表拉取与缓存、覆盖层、估算兜底、Agent 绑定解析（不自动猜默认）与自定义模型 ID 校验。
+- `src/capability/`：catalog / 评分表拉取与缓存、覆盖层、估算兜底、Agent 绑定解析（不自动猜默认）与自定义模型 ID 校验、CC Switch 只读候选（`ccswitch.ts`）。
 - `src/worker.ts`：`fleet.*` 请求处理、状态组装、一键派活。
 - `src/panel.tsx`：Orca components 面板。
 - `src/test-support/fixtures.ts`：测试夹具。

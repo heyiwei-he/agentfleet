@@ -296,6 +296,52 @@ describe('额度权重、四维覆盖、绑定与锁定', () => {
     await view.unmount()
   })
 
+  test('CC Switch 有配置时：下拉只列该应用配置的模型、标注来源，选定后发 fleet.setAgentBinding', async () => {
+    const base = readyState({ agentBindings: {} })
+    const state = {
+      ...base,
+      ccSwitch: {
+        status: 'available',
+        detail: 'C:/Users/he/.cc-switch/cc-switch.db',
+        byAgentKind: {
+          claude: [
+            { modelId: 'zhipu/glm-5.4', name: 'GLM-5.4', providerId: 'zhipu', providerName: 'Zhipu GLM' },
+            { modelId: 'qiniu/minimax/minimax-m4', name: 'minimax-m4', providerId: 'qiniu', providerName: 'Qiniu' }
+          ],
+          codex: [],
+          gemini: []
+        }
+      }
+    } as FleetState
+    const { view, calls } = await mountPanel(state)
+    assert.ok(view.find({ text: /CC Switch：已读取 2 个已配置模型/ }) !== null)
+    assert.ok(view.find({ text: /候选来自 CC Switch 的 claude 对应应用配置（2 个模型）/ }) !== null)
+    assert.ok(view.find({ text: /未在 CC Switch 里读到 codex 的模型配置/ }) !== null)
+    await view.select(view.find({ label: '所用模型：claude' })!, 'qiniu/minimax/minimax-m4')
+    assert.deepEqual(lastCall(calls, 'fleet.setAgentBinding'), {
+      agentKind: 'claude',
+      modelId: 'qiniu/minimax/minimax-m4'
+    })
+    await view.unmount()
+  })
+
+  test('CC Switch 不可用（未检测到 / 读取失败）时：提示原因并退回评分表候选', async () => {
+    const missing = { ...readyState(), ccSwitch: { status: 'missing', detail: 'C:/Users/he/.cc-switch/cc-switch.db', byAgentKind: {} } } as FleetState
+    const { view } = await mountPanel(missing)
+    assert.ok(view.find({ text: /CC Switch：未检测到（下拉改用评分表候选）/ }) !== null)
+    assert.ok(view.find({ text: /不代表你已开通或本机拥有/ }) !== null)
+    await view.select(view.find({ label: '所用模型：claude' })!, 'deepseek/deepseek-v4-flash')
+    await view.unmount()
+
+    const errored = {
+      ...readyState(),
+      ccSwitch: { status: 'error', detail: '读取 CC Switch 数据库失败：database is locked', byAgentKind: {} }
+    } as FleetState
+    const second = await mountPanel(errored)
+    assert.ok(second.view.find({ text: /CC Switch：读取失败（下拉改用评分表候选）/ }) !== null)
+    await second.view.unmount()
+  })
+
   test('改「锁定主模型」下拉：发 fleet.setLockedPrimary；自动选择时传 null', async () => {
     const { view, calls } = await mountPanel(readyState())
     await view.select(view.find({ label: '锁定主模型' })!, 'anthropic/claude-sonnet-5-6')
