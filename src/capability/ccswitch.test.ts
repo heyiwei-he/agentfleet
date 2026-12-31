@@ -5,6 +5,7 @@ import {
   ccSwitchAppForAgentKind,
   emptyCcSwitchInfo,
   loadCcSwitchInfo,
+  opencodeProviderIdsFromConfig,
   setCcSwitchLoader
 } from './ccswitch'
 import type { CcSwitchProviderRow } from './ccswitch'
@@ -67,6 +68,44 @@ describe('buildCcSwitchInfo：opencode / dsh', () => {
     assert.deepEqual(info.byAgentKind.claude, [])
     assert.deepEqual(info.byAgentKind.dsh, [])
     assert.equal(info.byAgentKind.opencode2.length, 1)
+  })
+
+  test('opencode 只保留实际写进 opencode 配置的供应商（opencodeProviderIds 过滤）', () => {
+    const rows = [
+      opencodeRow('qiniu', 'Qiniu', ['minimax/minimax-m4']),
+      opencodeRow('zhipu', 'Zhipu GLM', ['glm-5.4']),
+      opencodeRow('amd', 'AMD', ['Qwen4-35B-A3B'])
+    ]
+    const filtered = buildCcSwitchInfo(rows, ['opencode2'], { opencodeProviderIds: ['qiniu', 'amd'] })
+    assert.deepEqual(
+      filtered.byAgentKind.opencode2.map((c) => c.modelId),
+      ['qiniu/minimax/minimax-m4', 'amd/Qwen4-35B-A3B']
+    )
+    // 配置里一个供应商都没写 → 不列任何 opencode 模型（不再回退到全部 CC Switch 行）
+    const none = buildCcSwitchInfo(rows, ['opencode2'], { opencodeProviderIds: [] })
+    assert.deepEqual(none.byAgentKind.opencode2, [])
+    // 没传（读不到 opencode 配置）→ 保持原有行为，用 CC Switch 全部 opencode 行
+    const all = buildCcSwitchInfo(rows, ['opencode2'], {})
+    assert.equal(all.byAgentKind.opencode2.length, 3)
+    // 过滤只影响 opencode，不影响 dsh（dsh 仍取全部行）
+    const dshRows: CcSwitchProviderRow[] = [
+      { id: 'genesis', app_type: 'dsh', name: 'Genesis', is_current: 0, settings_config: JSON.stringify({ models: { 'kimi-k3.1-pro': { name: 'kimi-k3.1-pro' } } }) }
+    ]
+    const mixed = buildCcSwitchInfo([...rows, ...dshRows], ['opencode2', 'dsh'], { opencodeProviderIds: ['qiniu'] })
+    assert.deepEqual(mixed.byAgentKind.opencode2.map((c) => c.modelId), ['qiniu/minimax/minimax-m4'])
+    assert.deepEqual(mixed.byAgentKind.dsh.map((c) => c.modelId), ['genesis/kimi-k3.1-pro'])
+  })
+
+  test('opencodeProviderIdsFromConfig：只认顶层 provider 对象的键；缺文件/坏 JSON/无 provider 返回 null', () => {
+    assert.deepEqual(
+      opencodeProviderIdsFromConfig(JSON.stringify({ provider: { qiniu: {}, amd: {} }, model: 'x' })),
+      ['qiniu', 'amd']
+    )
+    assert.deepEqual(opencodeProviderIdsFromConfig(JSON.stringify({ provider: {} })), [])
+    assert.equal(opencodeProviderIdsFromConfig(JSON.stringify({ mcp: {} })), null)
+    assert.equal(opencodeProviderIdsFromConfig(JSON.stringify({ provider: ['qiniu'] })), null)
+    assert.equal(opencodeProviderIdsFromConfig(null), null)
+    assert.equal(opencodeProviderIdsFromConfig('{not json'), null)
   })
 
   test('settings_config 不是合法 JSON 或 models 缺失时忽略该行，不抛错', () => {

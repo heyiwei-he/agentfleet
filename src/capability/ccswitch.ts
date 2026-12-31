@@ -224,14 +224,24 @@ function candidatesForRow(
   }
 }
 
+/** 解析 opencode 实际生效的配置（~/.config/opencode/opencode.json），返回其中写着的 provider id 列表；解析不到返回 null。 */
+export function opencodeProviderIdsFromConfig(text: string | null): string[] | null {
+  const parsed = safeParseJson(text)
+  if (!isRecord(parsed) || !isRecord(parsed.provider)) return null
+  return Object.keys(parsed.provider)
+}
+
 /**
  * 纯函数：把 CC Switch 的 providers 行按已连接的 agentKind 归类成候选模型。
- * 对 opencode/dsh 取该应用下所有供应商的 models；其他应用只取 is_current=1 的当前供应商（没有则取全部）。
+ * - opencode：取 CC Switch 里配置过的供应商，但只保留 opencode 实际写进配置的供应商
+ *   （opts.opencodeProviderIds 为 null/未传时不过滤，兼容读不到 opencode 配置的情况）；
+ * - dsh：取该应用下所有供应商的 models；
+ * - 其他应用：只取 is_current=1 的当前供应商（没有则取全部）。
  */
 export function buildCcSwitchInfo(
   rows: CcSwitchProviderRow[],
   agentKinds: string[],
-  opts: { readTextFile?: (path: string) => string | null } = {}
+  opts: { readTextFile?: (path: string) => string | null; opencodeProviderIds?: string[] | null } = {}
 ): CcSwitchInfo {
   const byAgentKind: Record<string, CcSwitchCandidate[]> = {}
   const wantedApps = new Map<string, string[]>()
@@ -244,7 +254,11 @@ export function buildCcSwitchInfo(
   }
   for (const [app, kinds] of wantedApps) {
     for (const kind of kinds) byAgentKind[kind] = []
-    const appRows = rows.filter((r) => r.app_type === app)
+    let appRows = rows.filter((r) => r.app_type === app)
+    if (app === 'opencode' && Array.isArray(opts.opencodeProviderIds)) {
+      const allowed = new Set(opts.opencodeProviderIds)
+      appRows = appRows.filter((r) => allowed.has(r.id))
+    }
     if (appRows.length === 0) continue
     const useAll = app === 'opencode' || app === 'dsh'
     const currentRows = appRows.filter((r) => Number(r.is_current) === 1)
@@ -302,8 +316,21 @@ export async function readCcSwitchCatalog(agentKinds: string[]): Promise<CcSwitc
       return emptyCcSwitchInfo('error', `读取 CC Switch 数据库失败：${message}`, agentKinds)
     }
 
+    // opencode 的 CC Switch 候选只保留实际写进 opencode 生效配置的供应商（如 opencode.json 的 provider 键），
+    // 避免列出 CC Switch 里存着但当前 opencode 配置并未启用的供应商。
+    let opencodeProviderIds: string[] | null = null
+    try {
+      const livePath = path.join(os.homedir(), '.config', 'opencode', 'opencode.json')
+      opencodeProviderIds = opencodeProviderIdsFromConfig(
+        fs.existsSync(livePath) ? fs.readFileSync(livePath, 'utf8') : null
+      )
+    } catch {
+      opencodeProviderIds = null
+    }
+
     const info = buildCcSwitchInfo(rows, agentKinds, {
-      readTextFile: (p) => (fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : null)
+      readTextFile: (p) => (fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : null),
+      opencodeProviderIds
     })
     return { ...info, detail: dbPath }
   } catch (err) {

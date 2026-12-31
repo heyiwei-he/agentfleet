@@ -109,12 +109,13 @@ Orca 支持按 Git 仓库地址安装插件（`publisher` 由仓库 owner 决定
 
 | 面板里的 Agent kind | 读 CC Switch 的 `app_type` | 怎么取模型 |
 | --- | --- | --- |
-| `opencode` / `opencode2` | `opencode` | 所有供应商的 `settings_config.models` 键，拼成 `<providerId>/<modelKey>`（允许 modelKey 带 `/`） |
+| `opencode` / `opencode2` | `opencode` | 只保留 **opencode 实际写进配置** 的供应商（`~/.config/opencode/opencode.json` 的 `provider` 键），取其 `settings_config.models` 键拼成 `<providerId>/<modelKey>`（允许 modelKey 带 `/`）；opencode 配置文件读不到时才退回全部 CC Switch opencode 行 |
 | `dsh` | `dsh` | 同上 |
 | `codex` | `codex` | 当前供应商（`is_current=1`）配置里的 `model` + `model_catalog_json` 文件的 `slug` 列表，拼成 `<model_provider>/<slug>` |
 | `claude` / `gemini` / `grok` | `claude` / `gemini` / `grokbuild` | 当前供应商 `env` 里的模型变量（如 `ANTHROPIC_MODEL`），缺 provider 前缀时补 `anthropic/`、`google/`、`xai/` |
 
 - 没装 CC Switch / 数据库不存在 → 面板徽章「CC Switch：未检测到（下拉改用评分表候选）」；读取失败 → 「CC Switch：读取失败」，都自动退回评分表目录，插件其余功能不受影响。
+- opencode 的候选会按 `~/.config/opencode/opencode.json` 的 `provider` 键过滤：CC Switch 里存着但当前 opencode 配置没写的供应商（例如本机 CC Switch 有 `zhipu`、但 `opencode.json` 只写了 8 个供应商）不会出现在下拉里；如果 `opencode.json` 里一个供应商都没有则下拉为空，不会回退到全部 CC Switch 行。
 - 不在上面的 kind（如 `muse`）或 CC Switch 里没有该应用配置 → 该 Agent 的下拉退回评分表候选。
 - 该字段 `ccSwitch?: CcSwitchInfo` 是 `FleetState` 的向后兼容可选扩展，定义在 `src/capability/ccswitch.ts`；冻结的 `contracts/` 目录未改动（是否回写进 contracts v2 待维护者确认）。
 
